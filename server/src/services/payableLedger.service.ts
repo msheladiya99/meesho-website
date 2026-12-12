@@ -26,6 +26,263 @@ export const generateVendorPaymentNumber = (paymentDate?: Date | string): string
 };
 
 /**
+ * Strip legacy auto-generated "(Part of ₹X vendor payment)" suffix so notes read cleanly.
+ */
+export const stripLegacyPartNote = (rawNote?: string): { cleanNote: string; partTotalPaise: number } => {
+  const noteStr = (rawNote || '').trim();
+  if (!noteStr) return { cleanNote: '', partTotalPaise: 0 };
+
+  const match = noteStr.match(/^(.*?)\s*\(Part of ₹\s*([\d,]+(?:\.\d+)?)\s*vendor payment\)\s*$/i);
+  if (match) {
+    const parsedRupees = parseFloat(match[2].replace(/,/g, ''));
+    const partTotalPaise = !isNaN(parsedRupees) && parsedRupees > 0 ? Math.round(parsedRupees * 100) : 0;
+    return { cleanNote: match[1].trim(), partTotalPaise };
+  }
+
+  return { cleanNote: noteStr, partTotalPaise: 0 };
+};
+
+let legacyConsolidationPromise: Promise<void> | null = null;
+let lastLegacyCheckAt = 0;
+
+/**
+ * One-time / idempotent consolidation of historical per-bill split payment slices
+ * (created before VendorPayment batches existed) into unified VendorPayment records.
+ */
+export const consolidateLegacyVendorPayments = async (): Promise<number> => {
+  const [hasUnbatchedSp, hasUnbatchedVp] = await Promise.all([
+    StockPurchase.exists({
+      isDeleted: false,
+      'payments.0': { $exists: true },
+      payments: { $elemMatch: { $or: [{ paymentBatchId: { $exists: false } }, { paymentBatchId: null }] } },
+    }),
+    VendorPayable.exists({
+      isDeleted: false,
+      'payments.0': { $exists: true },
+      payments: { $elemMatch: { $or: [{ paymentBatchId: { $exists: false } }, { paymentBatchId: null }] } },
+    }),
+  ]);
+
+  if (!hasUnbatchedSp && !hasUnbatchedVp) return 0;
+
+  const [stockPurchases, generalPayables] = await Promise.all([
+    StockPurchase.find({
+      isDeleted: false,
+      'payments.0': { $exists: true },
+      payments: { $elemMatch: { $or: [{ paymentBatchId: { $exists: false } }, { paymentBatchId: null }] } },
+    }).lean(),
+    VendorPayable.find({
+      isDeleted: false,
+      'payments.0': { $exists: true },
+      payments: { $elemMatch: { $or: [{ paymentBatchId: { $exists: false } }, { paymentBatchId: null }] } },
+    }).lean(),
+  ]);
+
+  interface LegacySlice {
+    targetType: 'StockPurchase' | 'VendorPayable';
+    docId: mongoose.Types.ObjectId;
+    businessAccountId: mongoose.Types.ObjectId;
+    vendorId: mongoose.Types.ObjectId;
+    invoiceNumber: string;
+    payId: mongoose.Types.ObjectId;
+    amount: number;
+    paymentDate: Date;
+    paymentDay: string;
+    paidBy: 'business' | 'partner';
+    paidByPartnerId?: mongoose.Types.ObjectId;
+    paymentMode: PaymentMode;
+    referenceNumber?: string;
+    rawNotes?: string;
+    cleanNote: string;
+    partTotalPaise: number;
+    linkedExpenseId?: mongoose.Types.ObjectId;
+    recordedBy?: mongoose.Types.ObjectId;
+    createdMs: number;
+  }
+
+  const slices: LegacySlice[] = [];
+
+  const collectFromDoc = (
+    targetType: 'StockPurchase' | 'VendorPayable',
+    doc: any,
+    invNo: string
+  ) => {
+    if (!doc.businessAccount || !doc.vendor || !Array.isArray(doc.payments)) return;
+    for (const pay of doc.payments) {
+      if (pay.paymentBatchId || !pay._id || !pay.amount || pay.amount <= 0) continue;
+      const pDate = pay.paymentDate ? new Date(pay.paymentDate) : new Date(doc.purchaseDate || doc.payableDate || Date.now());
+      const { cleanNote, partTotalPaise } = stripLegacyPartNote(pay.notes);
+      slices.push({
+        targetType,
+        docId: new mongoose.Types.ObjectId(doc._id.toString()),
+        businessAccountId: new mongoose.Types.ObjectId(doc.businessAccount.toString()),
+        vendorId: new mongoose.Types.ObjectId(doc.vendor.toString()),
+        invoiceNumber: invNo,
+        payId: new mongoose.Types.ObjectId(pay._id.toString()),
+        amount: pay.amount,
+        paymentDate: pDate,
+        paymentDay: pDate.toISOString().slice(0, 10),
+        paidBy: pay.paidBy || (pay.paidByPartner ? 'partner' : 'business'),
+        paidByPartnerId: pay.paidByPartner ? new mongoose.Types.ObjectId(pay.paidByPartner.toString()) : undefined,
+        paymentMode: (pay.paymentMode as PaymentMode) || 'upi',
+        referenceNumber: pay.referenceNumber?.trim() || undefined,
+        rawNotes: pay.notes?.trim() || undefined,
+        cleanNote,
+        partTotalPaise,
+        linkedExpenseId: pay.linkedExpenseId ? new mongoose.Types.ObjectId(pay.linkedExpenseId.toString()) : undefined,
+        recordedBy: pay.recordedBy ? new mongoose.Types.ObjectId(pay.recordedBy.toString()) : undefined,
+        createdMs: pay.createdAt ? new Date(pay.createdAt).getTime() : 0,
+      });
+    }
+  };
+
+  for (const sp of stockPurchases) {
+    collectFromDoc('StockPurchase', sp, sp.vendorInvoiceNumber || sp._id.toString().slice(-6));
+  }
+  for (const vp of generalPayables) {
+    collectFromDoc('VendorPayable', vp, vp.billNumber || vp._id.toString().slice(-6));
+  }
+
+  if (slices.length === 0) return 0;
+
+  // Bucket slices by matching attributes, then split into discrete HTTP batches by timestamp window / target sum
+  const attributeBuckets = new Map<string, LegacySlice[]>();
+  for (const s of slices) {
+    const key = s.linkedExpenseId
+      ? `EXP:${s.linkedExpenseId.toString()}`
+      : [
+          s.businessAccountId.toString(),
+          s.vendorId.toString(),
+          s.paymentDay,
+          s.paidBy,
+          s.paidByPartnerId?.toString() || '',
+          s.paymentMode,
+          (s.referenceNumber || '').toLowerCase(),
+          s.cleanNote.toLowerCase(),
+          s.partTotalPaise,
+        ].join('|');
+
+    const arr = attributeBuckets.get(key) || [];
+    arr.push(s);
+    attributeBuckets.set(key, arr);
+  }
+
+  const batches: LegacySlice[][] = [];
+  for (const groupSlices of attributeBuckets.values()) {
+    groupSlices.sort((a, b) => a.createdMs - b.createdMs);
+
+    if (groupSlices[0].linkedExpenseId) {
+      batches.push(groupSlices);
+      continue;
+    }
+
+    let currentBatch: LegacySlice[] = [];
+    let currentSum = 0;
+
+    for (const slice of groupSlices) {
+      if (currentBatch.length === 0) {
+        currentBatch.push(slice);
+        currentSum = slice.amount;
+        continue;
+      }
+
+      const prev = currentBatch[currentBatch.length - 1];
+      const timeDiff = slice.createdMs > 0 && prev.createdMs > 0 ? slice.createdMs - prev.createdMs : Number.MAX_SAFE_INTEGER;
+      const maxWindow = slice.partTotalPaise > 0 ? 60_000 : 30_000;
+      const exceedsTarget = slice.partTotalPaise > 0 && currentSum + slice.amount > slice.partTotalPaise;
+
+      if (timeDiff <= maxWindow && !exceedsTarget) {
+        currentBatch.push(slice);
+        currentSum += slice.amount;
+      } else {
+        batches.push(currentBatch);
+        currentBatch = [slice];
+        currentSum = slice.amount;
+      }
+    }
+    if (currentBatch.length > 0) batches.push(currentBatch);
+  }
+
+  let createdCount = 0;
+
+  for (const batchSlices of batches) {
+    const first = batchSlices[0];
+    const totalAmount = batchSlices.reduce((sum, s) => sum + s.amount, 0);
+    if (totalAmount <= 0) continue;
+
+    const batchId = new mongoose.Types.ObjectId();
+    const paymentNumber = generateVendorPaymentNumber(first.paymentDate);
+
+    // Preserve meaningful user note, removing generic fallback if empty
+    const cleanNote =
+      first.cleanNote && first.cleanNote !== 'Vendor Due Payment' ? first.cleanNote : undefined;
+
+    await VendorPayment.create({
+      _id: batchId,
+      paymentNumber,
+      businessAccount: first.businessAccountId,
+      vendor: first.vendorId,
+      paymentDate: first.paymentDate,
+      amount: totalAmount,
+      allocatedAmount: totalAmount,
+      unallocatedAmount: 0,
+      paidBy: first.paidBy,
+      paidByPartner: first.paidByPartnerId,
+      paymentMode: first.paymentMode,
+      referenceNumber: first.referenceNumber,
+      notes: cleanNote,
+      allocations: batchSlices.map((s) => ({
+        targetType: s.targetType,
+        targetId: s.docId,
+        invoiceNumber: s.invoiceNumber,
+        amount: s.amount,
+      })),
+      linkedExpenseId: first.linkedExpenseId,
+      recordedBy: first.recordedBy,
+    });
+
+    for (const slice of batchSlices) {
+      const targetModel = (
+        slice.targetType === 'StockPurchase' ? StockPurchase : VendorPayable
+      ) as mongoose.Model<any>;
+      await targetModel.updateOne(
+        { _id: slice.docId, 'payments._id': slice.payId },
+        {
+          $set: {
+            'payments.$.paymentBatchId': batchId,
+            ...(cleanNote ? { 'payments.$.notes': cleanNote } : {}),
+          },
+        }
+      );
+    }
+
+    createdCount++;
+  }
+
+  return createdCount;
+};
+
+export const ensureLegacyPaymentsConsolidated = async (): Promise<void> => {
+  const now = Date.now();
+  if (now - lastLegacyCheckAt < 60_000) return;
+
+  if (!legacyConsolidationPromise) {
+    legacyConsolidationPromise = consolidateLegacyVendorPayments()
+      .then(() => {
+        lastLegacyCheckAt = Date.now();
+      })
+      .catch((err) => {
+        console.error('Error consolidating legacy vendor payments:', err);
+      })
+      .finally(() => {
+        legacyConsolidationPromise = null;
+      });
+  }
+
+  await legacyConsolidationPromise;
+};
+
+/**
  * Create a single consolidated Partner Expense record when a partner pays a vendor bill or lump-sum out-of-pocket.
  */
 export const createPartnerExpenseForVendorPayment = async (params: {
@@ -480,6 +737,8 @@ export const listUnifiedVendorPayments = async (params: {
     limit = 25,
   } = params;
 
+  await ensureLegacyPaymentsConsolidated();
+
   const accFilter = buildAccountFilter(accountId, allowedAccounts);
   const vendorFilter =
     vendorId && vendorId !== 'all' && mongoose.Types.ObjectId.isValid(vendorId)
@@ -531,6 +790,7 @@ export const listUnifiedVendorPayments = async (params: {
     const vObj = vp.vendor as any;
     const bObj = vp.businessAccount as any;
     const pObj = vp.paidByPartner as any;
+    const cleanNote = stripLegacyPartNote(vp.notes).cleanNote;
 
     items.push({
       _id: vp._id.toString(),
@@ -547,7 +807,7 @@ export const listUnifiedVendorPayments = async (params: {
       paidByPartner: pObj ? { _id: pObj._id.toString(), name: pObj.name } : null,
       paymentMode: vp.paymentMode || 'upi',
       referenceNumber: vp.referenceNumber,
-      notes: vp.notes,
+      notes: cleanNote && cleanNote !== 'Vendor Due Payment' ? cleanNote : undefined,
       allocations: (vp.allocations || []).map((a) => ({
         targetType: a.targetType,
         targetId: a.targetId.toString(),
@@ -802,6 +1062,8 @@ export const buildPayableLedger = async (params: {
 }) => {
   const { accountId, allowedAccounts, vendorId = 'all', entryType = 'all', startDate, endDate, search } = params;
 
+  await ensureLegacyPaymentsConsolidated();
+
   const isSingleVendor = vendorId !== 'all' && mongoose.Types.ObjectId.isValid(vendorId);
   let singleVendorDoc: any = null;
   if (isSingleVendor) {
@@ -993,24 +1255,17 @@ export const buildPayableLedger = async (params: {
     }
   }
 
-  // 3. Consolidated VendorPayment Credits (e.g., ₹10,000 paid on 12 Dec 2026)
+  // 3. Consolidated VendorPayment Credits (e.g., ₹5,000 or ₹10,000 paid on a date)
   for (const vp of vendorPayments) {
     const vObj = vp.vendor as any;
     const vId = vObj?._id ? vObj._id.toString() : vp.vendor?.toString();
     const vName = vObj?.name || 'Vendor';
+    const cleanNote = stripLegacyPartNote(vp.notes).cleanNote;
 
-    const settledLabels = (vp.allocations || [])
-      .map((a) => `#${a.invoiceNumber || a.targetId.toString().slice(-4)}`)
-      .join(', ');
-
-    let desc = `Payment to ${vName}`;
-    if (settledLabels && vp.unallocatedAmount > 0) {
-      desc = `Payment to ${vName} (Settled ${settledLabels} + Advance ₹${(vp.unallocatedAmount / 100).toFixed(2)})`;
-    } else if (settledLabels) {
-      desc = `Payment to ${vName} (Settled ${settledLabels})`;
-    } else {
-      desc = `Advance / On-Account Payment to ${vName}`;
-    }
+    const desc =
+      vp.allocatedAmount === 0 && vp.unallocatedAmount > 0
+        ? `Advance / On-Account Payment to ${vName}`
+        : `Vendor Payment Paid — ${vName}`;
 
     rawEntries.push({
       id: `vpay_${vp._id}`,
@@ -1029,7 +1284,7 @@ export const buildPayableLedger = async (params: {
       paymentMode: vp.paymentMode,
       paidByPartner: vp.paidByPartner,
       referenceNumber: vp.referenceNumber,
-      notes: vp.notes,
+      notes: cleanNote && cleanNote !== 'Vendor Due Payment' ? cleanNote : undefined,
       vendorPaymentId: vp._id.toString(),
       allocations: (vp.allocations || []).map((a) => ({
         targetType: a.targetType,
@@ -1147,6 +1402,7 @@ export const getAccountingSummaryData = async (params: {
   endDate?: string;
 }) => {
   const { accountId, allowedAccounts, startDate, endDate } = params;
+  await ensureLegacyPaymentsConsolidated();
   const accFilter = buildAccountFilter(accountId, allowedAccounts);
 
   const spDateFilter: Record<string, any> = {};

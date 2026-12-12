@@ -137,6 +137,7 @@ const StockPurchasesPage: React.FC = () => {
   const [paymentNotes, setPaymentNotes] = useState<string>('');
   const [deletePaymentTarget, setDeletePaymentTarget] = useState<{ purchaseId: string; paymentId: string; amount: number; invoiceNo?: string } | null>(null);
   const [deleteUnifiedPaymentTarget, setDeleteUnifiedPaymentTarget] = useState<VendorPaymentRecord | null>(null);
+  const [expandedAllocIds, setExpandedAllocIds] = useState<Record<string, boolean>>({});
 
   // Payments Made Tab Filters
   const [paySearch, setPaySearch] = useState('');
@@ -1469,7 +1470,7 @@ const StockPurchasesPage: React.FC = () => {
                         <th>Voucher / Ref</th>
                         <th>Vendor</th>
                         <th>Paid By &amp; Mode</th>
-                        <th>Applied To / Bill Allocations</th>
+                        <th>Payment Notes &amp; Details</th>
                         <th className="text-right">Amount Paid (Cr)</th>
                         <th className="text-right pr-3">Action</th>
                       </tr>
@@ -1477,6 +1478,8 @@ const StockPurchasesPage: React.FC = () => {
                     <tbody>
                       {vendorPaymentsRes.payments.map((pay) => {
                         const isPartner = pay.paidBy === 'partner' && Boolean(pay.paidByPartner?.name);
+                        const hasAllocs = (pay.allocations || []).length > 0;
+                        const isExpanded = Boolean(expandedAllocIds[pay._id]);
                         return (
                           <tr key={pay._id} className="hover:bg-emerald-50/20 transition-colors">
                             <td className="whitespace-nowrap font-semibold text-gray-900 text-xs">
@@ -1522,25 +1525,43 @@ const StockPurchasesPage: React.FC = () => {
                             </td>
 
                             <td className="text-xs max-w-xs">
-                              <div className="flex flex-wrap gap-1">
-                                {(pay.allocations || []).map((alloc, i) => (
-                                  <span
-                                    key={`${alloc.targetId}-${i}`}
-                                    className="px-1.5 py-0.5 rounded bg-gray-100 border border-gray-200 text-[10px] font-mono text-gray-700"
-                                  >
-                                    #{alloc.invoiceNumber || alloc.targetId.slice(-4)} ({formatCurrency(alloc.amount)})
-                                  </span>
-                                ))}
+                              <span className="font-medium text-gray-800 block">
+                                {pay.notes || 'Vendor Account Payment'}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1">
                                 {pay.unallocatedAmount > 0 && (
                                   <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-700">
                                     Advance Credit: {formatCurrency(pay.unallocatedAmount)}
                                   </span>
                                 )}
+                                {hasAllocs && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedAllocIds((prev) => ({
+                                        ...prev,
+                                        [pay._id]: !prev[pay._id],
+                                      }))
+                                    }
+                                    className="text-[10px] font-medium text-gray-500 hover:text-indigo-700 underline decoration-dotted cursor-pointer"
+                                  >
+                                    {isExpanded
+                                      ? 'Hide adjustment'
+                                      : `On-Account (${pay.allocations.length} ${pay.allocations.length === 1 ? 'bill' : 'bills'} adjusted)`}
+                                  </button>
+                                )}
                               </div>
-                              {pay.notes && (
-                                <span className="block text-[11px] text-gray-500 mt-0.5 truncate" title={pay.notes}>
-                                  {pay.notes}
-                                </span>
+                              {isExpanded && hasAllocs && (
+                                <div className="flex flex-wrap gap-1 mt-1.5 pt-1 border-t border-gray-100">
+                                  {pay.allocations.map((alloc, i) => (
+                                    <span
+                                      key={`${alloc.targetId}-${i}`}
+                                      className="px-1.5 py-0.5 rounded bg-gray-100 border border-gray-200 text-[10px] font-mono text-gray-700"
+                                    >
+                                      #{alloc.invoiceNumber || alloc.targetId.slice(-4)} ({formatCurrency(alloc.amount)})
+                                    </span>
+                                  ))}
+                                </div>
                               )}
                             </td>
 
@@ -1754,7 +1775,7 @@ const StockPurchasesPage: React.FC = () => {
                       {ledgerVendorId === 'all' && <th>Vendor</th>}
                       <th>Type</th>
                       <th>Bill / Voucher #</th>
-                      <th>Particulars &amp; Allocations</th>
+                      <th>Particulars &amp; Notes</th>
                       <th>Paid By (Source)</th>
                       <th className="text-right">Debit (Dr - Bill)</th>
                       <th className="text-right">Credit (Cr - Paid)</th>
@@ -1838,20 +1859,38 @@ const StockPurchasesPage: React.FC = () => {
 
                           <td className="text-xs text-gray-800 max-w-sm">
                             <span className="font-medium block">{entry.description}</span>
+                            {entry.notes && <span className="block text-[11px] text-gray-600 mt-0.5">{entry.notes}</span>}
+                            {entry.referenceNumber && <span className="block text-[10px] font-mono text-gray-400">UTR/Ref: {entry.referenceNumber}</span>}
                             {entry.allocations && entry.allocations.length > 0 && (
-                              <div className="flex flex-wrap gap-1 mt-1">
-                                {entry.allocations.map((a, aIdx) => (
-                                  <span
-                                    key={`${a.targetId}-${aIdx}`}
-                                    className="px-1.5 py-0.2 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-mono text-emerald-800"
-                                  >
-                                    #{a.invoiceNumber || a.targetId.slice(-4)}: {formatCurrency(a.amount)}
-                                  </span>
-                                ))}
+                              <div className="mt-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedAllocIds((prev) => ({
+                                      ...prev,
+                                      [entry.id]: !prev[entry.id],
+                                    }))
+                                  }
+                                  className="text-[10px] font-medium text-gray-400 hover:text-indigo-700 underline decoration-dotted cursor-pointer"
+                                >
+                                  {expandedAllocIds[entry.id]
+                                    ? 'Hide bill breakup'
+                                    : `${entry.allocations.length} ${entry.allocations.length === 1 ? 'bill' : 'bills'} adjusted`}
+                                </button>
+                                {expandedAllocIds[entry.id] && (
+                                  <div className="flex flex-wrap gap-1 mt-1">
+                                    {entry.allocations.map((a, aIdx) => (
+                                      <span
+                                        key={`${a.targetId}-${aIdx}`}
+                                        className="px-1.5 py-0.2 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-mono text-emerald-800"
+                                      >
+                                        #{a.invoiceNumber || a.targetId.slice(-4)}: {formatCurrency(a.amount)}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                             )}
-                            {entry.notes && <span className="block text-[11px] text-gray-500 mt-0.5">{entry.notes}</span>}
-                            {entry.referenceNumber && <span className="block text-[10px] font-mono text-gray-400">UTR/Ref: {entry.referenceNumber}</span>}
                           </td>
 
                           <td className="text-xs">

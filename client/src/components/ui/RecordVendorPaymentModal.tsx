@@ -434,14 +434,14 @@ export const RecordVendorPaymentModal: React.FC<RecordVendorPaymentModalProps> =
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <label className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
               <Layers className="w-3.5 h-3.5 text-indigo-600" />
-              How should this payment apply?
+              Payment Entry Mode
             </label>
             <div className="flex items-center gap-1 bg-white p-0.5 rounded-lg border border-indigo-200">
               {(
                 [
-                  { id: 'fifo', label: 'Auto (Oldest First)' },
-                  { id: 'specific', label: 'Pick Bills' },
+                  { id: 'fifo', label: 'Running Account (Recommended)' },
                   { id: 'advance', label: 'Advance Only' },
+                  { id: 'specific', label: 'Pick Specific Bills' },
                 ] as const
               ).map((opt) => (
                 <button
@@ -506,19 +506,20 @@ export const RecordVendorPaymentModal: React.FC<RecordVendorPaymentModalProps> =
               <span>
                 {allocationMode === 'advance' ? (
                   <>
-                    Full <strong>{formatCurrency(amountPaise)}</strong> will be recorded as{' '}
-                    <strong>On-Account / Advance Credit</strong> on {formatDate(paymentDate)}.
+                    Records <strong>1 payment entry of {formatCurrency(amountPaise)}</strong> on{' '}
+                    <strong>{formatDate(paymentDate)}</strong> as{' '}
+                    <strong>Advance / On-Account Credit</strong>.
                   </>
                 ) : advanceCreatedPaise > 0 ? (
                   <>
-                    <strong>{formatCurrency(billSettledPaise)}</strong> settles open due bills +{' '}
-                    <strong>{formatCurrency(advanceCreatedPaise)}</strong> stored as{' '}
-                    <strong>Advance Credit</strong> with vendor.
+                    Records <strong>1 payment entry of {formatCurrency(amountPaise)}</strong> on{' '}
+                    <strong>{formatDate(paymentDate)}</strong> ({formatCurrency(billSettledPaise)} adjusts vendor due +{' '}
+                    <strong>{formatCurrency(advanceCreatedPaise)}</strong> advance credit).
                   </>
                 ) : (
                   <>
-                    <strong>{formatCurrency(amountPaise)}</strong> will clear open payable bills on{' '}
-                    <strong>{formatDate(paymentDate)}</strong>. Remaining vendor due:{' '}
+                    Records <strong>1 single payment entry of {formatCurrency(amountPaise)}</strong> on{' '}
+                    <strong>{formatDate(paymentDate)}</strong> (not split into bill-wise rows). Remaining vendor due:{' '}
                     <strong>{formatCurrency(Math.max(0, vendorDuePaise - amountPaise))}</strong>.
                   </>
                 )}

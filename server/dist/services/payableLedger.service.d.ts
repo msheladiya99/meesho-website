@@ -4,6 +4,19 @@ import { IVendorPayment } from '../models/VendorPayment';
 export declare const buildAccountFilter: (accountId?: string, allowedAccounts?: string[]) => Record<string, unknown>;
 export declare const generateVendorPaymentNumber: (paymentDate?: Date | string) => string;
 /**
+ * Strip legacy auto-generated "(Part of ₹X vendor payment)" suffix so notes read cleanly.
+ */
+export declare const stripLegacyPartNote: (rawNote?: string) => {
+    cleanNote: string;
+    partTotalPaise: number;
+};
+/**
+ * One-time / idempotent consolidation of historical per-bill split payment slices
+ * (created before VendorPayment batches existed) into unified VendorPayment records.
+ */
+export declare const consolidateLegacyVendorPayments: () => Promise<number>;
+export declare const ensureLegacyPaymentsConsolidated: () => Promise<void>;
+/**
  * Create a single consolidated Partner Expense record when a partner pays a vendor bill or lump-sum out-of-pocket.
  */
 export declare const createPartnerExpenseForVendorPayment: (params: {

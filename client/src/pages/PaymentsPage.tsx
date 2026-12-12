@@ -78,6 +78,7 @@ export const PaymentsPage: React.FC = () => {
   >('all');
   const [reconSearch, setReconSearch] = useState('');
   const [copiedDisputeId, setCopiedDisputeId] = useState<string | null>(null);
+  const [expandedAllocIds, setExpandedAllocIds] = useState<Record<string, boolean>>({});
 
   // Reconciliation Query
   const { data: reconRes, isLoading: isReconLoading } = useQuery({
@@ -1496,12 +1497,15 @@ export const PaymentsPage: React.FC = () => {
                       <th className="p-3">Voucher / UTR</th>
                       <th className="p-3">Vendor</th>
                       <th className="p-3">Paid By &amp; Mode</th>
-                      <th className="p-3">Applied Bills</th>
+                      <th className="p-3">Payment Notes &amp; Details</th>
                       <th className="p-3 text-right">Amount Paid (Cr)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {vendorPaymentsRes.payments.map((pay) => (
+                    {vendorPaymentsRes.payments.map((pay) => {
+                      const hasAllocs = (pay.allocations || []).length > 0;
+                      const isExpanded = Boolean(expandedAllocIds[pay._id]);
+                      return (
                       <tr key={pay._id} className="hover:bg-emerald-50/20">
                         <td className="p-3 font-semibold text-gray-900 whitespace-nowrap">{formatDate(pay.paymentDate)}</td>
                         <td className="p-3 font-mono">
@@ -1524,24 +1528,47 @@ export const PaymentsPage: React.FC = () => {
                           </span>
                         </td>
                         <td className="p-3">
-                          <div className="flex flex-wrap gap-1">
-                            {(pay.allocations || []).map((a, i) => (
-                              <span key={`${a.targetId}-${i}`} className="px-1.5 py-0.5 bg-gray-100 rounded border border-gray-200 font-mono text-[10px]">
-                                #{a.invoiceNumber || a.targetId.slice(-4)} ({formatCurrency(a.amount)})
-                              </span>
-                            ))}
+                          <div className="font-medium text-gray-800">
+                            {pay.notes || 'Vendor Account Payment'}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
                             {pay.unallocatedAmount > 0 && (
                               <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded border border-indigo-200 font-semibold text-[10px]">
-                                Adv: {formatCurrency(pay.unallocatedAmount)}
+                                Advance Credit: {formatCurrency(pay.unallocatedAmount)}
                               </span>
                             )}
+                            {hasAllocs && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedAllocIds((prev) => ({
+                                    ...prev,
+                                    [pay._id]: !prev[pay._id],
+                                  }))
+                                }
+                                className="text-[10px] text-gray-500 hover:text-indigo-700 underline decoration-dotted cursor-pointer"
+                              >
+                                {isExpanded
+                                  ? 'Hide adjustment'
+                                  : `On-Account (${pay.allocations.length} ${pay.allocations.length === 1 ? 'bill' : 'bills'} adjusted)`}
+                              </button>
+                            )}
                           </div>
+                          {isExpanded && hasAllocs && (
+                            <div className="flex flex-wrap gap-1 mt-1 pt-1 border-t border-gray-100">
+                              {pay.allocations.map((a, i) => (
+                                <span key={`${a.targetId}-${i}`} className="px-1.5 py-0.5 bg-gray-100 rounded border border-gray-200 font-mono text-[10px]">
+                                  #{a.invoiceNumber || a.targetId.slice(-4)} ({formatCurrency(a.amount)})
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </td>
                         <td className="p-3 text-right font-extrabold text-emerald-700 text-sm whitespace-nowrap">
                           {formatCurrency(pay.amount)}
                         </td>
                       </tr>
-                    ))}
+                    )})}
                   </tbody>
                 </table>
               </div>
