@@ -260,29 +260,90 @@ export interface StockVendorDueSummary {
   vendorName: string;
   vendorPhone?: string;
   totalPurchased: number; // paise
+  totalOtherPayables?: number; // paise
+  totalDebit?: number; // paise
   totalPaid: number;      // paise
+  totalAdvance?: number;  // paise
   totalDue: number;       // paise
+  netBalance?: number;    // paise (can be negative if advance)
   invoiceCount: number;
+  payableCount?: number;
   unpaidCount: number;
+  paymentsCount?: number;
 }
 
 export interface StockAccountingSummary {
   totalPurchased: number; // paise
+  totalOtherPayables?: number; // paise
+  totalInvoiced?: number; // paise
   totalPaid: number;      // paise
+  totalAdvanceCredit?: number; // paise
   totalDue: number;       // paise
   totalPurchases: number;
+  totalPayablesCount?: number;
+  totalPaymentsCount?: number;
   paidCount: number;
   partialCount: number;
   unpaidCount: number;
   vendors: StockVendorDueSummary[];
 }
 
+export interface VendorPayable {
+  _id: string;
+  businessAccount: BusinessAccount | string;
+  vendor: Vendor | string;
+  payableDate: string;
+  dueDate?: string;
+  billNumber?: string;
+  category: string;
+  description: string;
+  totalAmount: number; // paise
+  paidAmount: number;  // paise
+  dueAmount: number;   // paise
+  paymentStatus: 'paid' | 'partial' | 'unpaid';
+  payments?: StockPurchasePayment[];
+  notes?: string;
+  createdAt: string;
+}
+
+export interface VendorPaymentAllocation {
+  targetType: 'StockPurchase' | 'VendorPayable';
+  targetId: string;
+  invoiceNumber?: string;
+  amount: number; // paise
+}
+
+export interface VendorPaymentRecord {
+  _id: string;
+  paymentNumber?: string;
+  source: 'vendor_payment' | 'legacy_bill_payment' | 'direct_bill_paid';
+  canDelete: boolean;
+  paymentDate: string;
+  amount: number; // paise
+  allocatedAmount: number;
+  unallocatedAmount: number;
+  vendor: { _id: string; name: string; phone?: string; company?: string } | null;
+  businessAccount?: { _id: string; name: string; gstin?: string } | null;
+  paidBy: 'business' | 'partner';
+  paidByPartner?: { _id: string; name: string } | null;
+  paymentMode: PaymentMode | string;
+  referenceNumber?: string;
+  notes?: string;
+  allocations: VendorPaymentAllocation[];
+  purchaseId?: string;
+  embeddedPaymentId?: string;
+}
+
 export interface VendorLedgerEntry {
   id: string;
   date: string;
   type: 'debit' | 'credit';
-  entryType: 'purchase' | 'payment';
+  entryType: 'purchase' | 'payable' | 'payment';
+  vendorId?: string;
+  vendorName?: string;
   invoiceNumber?: string;
+  paymentNumber?: string;
+  category?: string;
   description: string;
   debit: number;   // paise
   credit: number;  // paise
@@ -293,7 +354,11 @@ export interface VendorLedgerEntry {
   referenceNumber?: string;
   notes?: string;
   purchaseId?: string;
+  payableId?: string;
+  vendorPaymentId?: string;
   paymentId?: string;
+  allocations?: VendorPaymentAllocation[];
+  unallocatedAmount?: number;
 }
 
 export interface VendorLedgerResponse {
@@ -304,10 +369,18 @@ export interface VendorLedgerResponse {
     company?: string;
     gstin?: string;
   };
+  openingBalance?: number;
+  openingDebit?: number;
+  openingCredit?: number;
   totalDebit: number;   // paise
   totalCredit: number;  // paise
+  allTimeTotalDebit?: number;
+  allTimeTotalCredit?: number;
   closingBalance: number; // paise
+  allTimeClosingBalance?: number;
   totalPurchases: number;
+  totalPayables?: number;
+  totalPayments?: number;
   entries: VendorLedgerEntry[];
 }
 

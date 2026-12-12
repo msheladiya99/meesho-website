@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Edit2, Trash2 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { Plus, Edit2, Trash2, BookOpen, CreditCard, Search } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { vendorsApi } from '../services/inventory.service';
+import { vendorsApi, stockPurchasesApi } from '../services/inventory.service';
+import { useAccountStore } from '../store/accountStore';
+import { formatCurrency } from '../lib/utils';
 import Modal from '../components/ui/Modal';
+import RecordVendorPaymentModal from '../components/ui/RecordVendorPaymentModal';
 import { EmptyState, LoadingSpinner, ConfirmDialog } from '../components/ui/Feedback';
 import { Pagination, TableSummaryStatus } from '../components/ui/Pagination';
-import { Search } from 'lucide-react';
 import toast from 'react-hot-toast';
 import type { Vendor } from '../types';
 
@@ -26,15 +29,27 @@ type FormData = z.infer<typeof schema>;
 
 const VendorsPage: React.FC = () => {
   const qc = useQueryClient();
+  const navigate = useNavigate();
+  const { activeAccountId } = useAccountStore();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingVendor, setEditingVendor] = useState<Vendor | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [payingVendorId, setPayingVendorId] = useState<string | undefined>(undefined);
+  const [isPayModalOpen, setIsPayModalOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
   const { data, isLoading } = useQuery({ queryKey: ['vendors'], queryFn: () => vendorsApi.list() });
+  const { data: summaryRes } = useQuery({
+    queryKey: ['accounting-summary', activeAccountId],
+    queryFn: () =>
+      stockPurchasesApi.getAccountingSummary({
+        accountId: activeAccountId === 'all' ? undefined : activeAccountId,
+      }),
+  });
   const rawVendors: Vendor[] = data?.data?.data || [];
+  const vendorSummaries = summaryRes?.data?.data?.vendors || [];
 
   const vendors = React.useMemo(() => {
     if (!search.trim()) return rawVendors;
@@ -119,30 +134,75 @@ const VendorsPage: React.FC = () => {
                     <th>Vendor</th>
                     <th className="hidden sm:table-cell">Company</th>
                     <th>Phone</th>
-                    <th className="hidden md:table-cell">Email</th>
+                    <th className="text-right">Total Bills (Dr)</th>
+                    <th className="text-right">Paid (Cr)</th>
+                    <th className="text-right">Balance Due</th>
                     <th className="hidden lg:table-cell">GSTIN</th>
                     <th className="text-right pr-2">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {paginatedVendors.map(v => (
-                    <tr key={v._id}>
-                      <td className="font-medium">
-                        <div className="text-xs text-gray-900">{v.name}</div>
-                        {v.company && <div className="sm:hidden text-[10px] text-gray-400">{v.company}</div>}
-                      </td>
-                      <td className="hidden sm:table-cell text-xs">{v.company || '—'}</td>
-                      <td className="text-xs text-gray-700">{v.phone || '—'}</td>
-                      <td className="hidden md:table-cell text-xs text-gray-500">{v.email || '—'}</td>
-                      <td className="hidden lg:table-cell font-mono text-xs">{v.gstin || '—'}</td>
-                      <td className="text-right pr-2">
-                        <div className="flex items-center justify-end gap-1">
-                          <button onClick={() => openEdit(v)} className="p-1 sm:p-1.5 rounded hover:bg-gray-100 text-gray-400 hover:text-gray-700"><Edit2 className="w-3.5 h-3.5" /></button>
-                          <button onClick={() => setDeleteId(v._id)} className="p-1 sm:p-1.5 rounded hover:bg-red-50 text-gray-400 hover:text-red-600"><Trash2 className="w-3.5 h-3.5" /></button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                  {paginatedVendors.map(v => {
+                    const summary = vendorSummaries.find(s => s.vendorId === v._id);
+                    const totalDebit = summary?.totalDebit ?? summary?.totalPurchased ?? 0;
+                    const totalPaid = summary?.totalPaid ?? 0;
+                    const totalDue = summary?.totalDue ?? 0;
+                    const netBalance = summary?.netBalance ?? totalDue;
+
+                    return (
+                      <tr key={v._id}>
+                        <td className="font-medium">
+                          <div className="text-xs font-bold text-gray-900">{v.name}</div>
+                          {v.company && <div className="sm:hidden text-[10px] text-gray-400">{v.company}</div>}
+                        </td>
+                        <td className="hidden sm:table-cell text-xs">{v.company || '—'}</td>
+                        <td className="text-xs text-gray-700">{v.phone || '—'}</td>
+                        <td className="text-right text-xs font-semibold text-gray-900">
+                          {formatCurrency(totalDebit)}
+                        </td>
+                        <td className="text-right text-xs font-semibold text-emerald-700">
+                          {formatCurrency(totalPaid)}
+                        </td>
+                        <td className="text-right text-xs font-bold">
+                          {totalDue > 0 ? (
+                            <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                              {formatCurrency(totalDue)} Dr
+                            </span>
+                          ) : netBalance < 0 ? (
+                            <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              Adv: {formatCurrency(Math.abs(netBalance))}
+                            </span>
+                          ) : (
+                            <span className="text-emerald-600">₹0.00</span>
+                          )}
+                        </td>
+                        <td className="hidden lg:table-cell font-mono text-xs">{v.gstin || '—'}</td>
+                        <td className="text-right pr-2">
+                          <div className="flex items-center justify-end gap-1">
+                            <button
+                              onClick={() => {
+                                setPayingVendorId(v._id);
+                                setIsPayModalOpen(true);
+                              }}
+                              className="px-2 py-1 rounded text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 inline-flex items-center gap-1 cursor-pointer"
+                              title="Record Payment to Vendor"
+                            >
+                              <CreditCard className="w-3 h-3" /> Pay
+                            </button>
+                            <button
+                              onClick={() => navigate(`/stock-purchases?tab=ledger&vendorId=${v._id}`)}
+                              className="px-2 py-1 rounded text-[11px] font-semibold text-primary-700 bg-primary-50 hover:bg-primary-100 border border-primary-200 inline-flex items-center gap-1 cursor-pointer"
+                              title="View Vendor Payable Ledger"
+                            >
+                              <BookOpen className="w-3 h-3" /> Ledger
+                            </button>
+                            <button onClick={() => openEdit(v)} className="p-1 sm:p-1.5 rounded hover:bg-gray-100 text-gray-400 hover:text-gray-700"><Edit2 className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => setDeleteId(v._id)} className="p-1 sm:p-1.5 rounded hover:bg-red-50 text-gray-400 hover:text-red-600"><Trash2 className="w-3.5 h-3.5" /></button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -178,6 +238,16 @@ const VendorsPage: React.FC = () => {
       </Modal>
 
       <ConfirmDialog isOpen={!!deleteId} title="Delete Vendor" message="Remove this vendor?" onConfirm={() => deleteId && deleteMut.mutate(deleteId)} onCancel={() => setDeleteId(null)} confirmText="Delete" isDangerous />
+
+      <RecordVendorPaymentModal
+        isOpen={isPayModalOpen}
+        onClose={() => {
+          setIsPayModalOpen(false);
+          setPayingVendorId(undefined);
+        }}
+        initialVendorId={payingVendorId}
+        vendorSummaries={vendorSummaries}
+      />
     </div>
   );
 };

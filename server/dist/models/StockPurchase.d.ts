@@ -8,6 +8,7 @@ export interface IStockPurchaseItem {
 export type PaymentMode = 'upi' | 'bank_transfer' | 'cash' | 'cheque' | 'partner_out_of_pocket' | 'other';
 export interface IStockPurchasePayment {
     _id?: mongoose.Types.ObjectId;
+    paymentBatchId?: mongoose.Types.ObjectId;
     amount: number;
     paymentDate: Date;
     paidBy: 'business' | 'partner';

@@ -80,6 +80,10 @@ export const dateRangePresets = () => {
       startDate: d.startOf('year').format('YYYY-MM-DD'),
       endDate: d.endOf('year').format('YYYY-MM-DD'),
     },
+    allTime: {
+      startDate: '2020-01-01',
+      endDate: d.add(1, 'year').endOf('year').format('YYYY-MM-DD'),
+    },
   };
 };
 

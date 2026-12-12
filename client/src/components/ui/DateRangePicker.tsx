@@ -16,6 +16,7 @@ const presets = [
   { label: 'This Month', key: 'thisMonth' as const },
   { label: 'Last Month', key: 'lastMonth' as const },
   { label: 'This Year', key: 'thisYear' as const },
+  { label: 'All Time', key: 'allTime' as const },
 ];
 
 const DateRangePicker: React.FC<Props> = ({ value, onChange }) => {

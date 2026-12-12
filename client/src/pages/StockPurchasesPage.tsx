@@ -1,10 +1,12 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import {
   Plus, Edit2, Trash2, TruckIcon, Search, Eye,
   Package, CreditCard, Calendar, AlertCircle, Loader2,
   CheckCircle2, Building2, Receipt, ArrowRight, Clock,
-  Check, X, BookOpen, ArrowUpRight, ArrowDownLeft, FileText, User
+  Check, X, BookOpen, ArrowUpRight, ArrowDownLeft, FileText, User,
+  Download, Wallet, Layers
 } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { stockPurchasesApi, vendorsApi } from '../services/inventory.service';
@@ -13,12 +15,23 @@ import { useAccountStore } from '../store/accountStore';
 import { formatCurrency, formatDate, rupeesToPaise, paiseToRupees, dateRangePresets, calculateNextInvoiceNumber } from '../lib/utils';
 import DateRangePicker from '../components/ui/DateRangePicker';
 import Modal from '../components/ui/Modal';
+import RecordVendorPaymentModal from '../components/ui/RecordVendorPaymentModal';
+import AddPayableModal from '../components/ui/AddPayableModal';
 import { EmptyState, LoadingSpinner, ConfirmDialog } from '../components/ui/Feedback';
 import { Pagination, TableSummaryStatus } from '../components/ui/Pagination';
 import toast from 'react-hot-toast';
-import type { DateRange, StockPurchase, Vendor, Partner, PaymentMode } from '../types';
+import type {
+  DateRange,
+  StockPurchase,
+  Vendor,
+  Partner,
+  PaymentMode,
+  VendorPayable,
+  VendorPaymentRecord,
+} from '../types';
 
 interface FormData {
+  businessAccount?: string;
   purchaseDate: string;
   vendor: string;
   vendorInvoiceNumber?: string;
@@ -31,6 +44,24 @@ interface FormData {
   notes?: string;
 }
 
+interface PayableBillSummaryRow {
+  kind: 'stock' | 'payable';
+  _id: string;
+  date: string;
+  vendorId: string;
+  vendorName: string;
+  invoiceNumber?: string;
+  categoryOrQtyLabel: string;
+  unitPricePaise?: number;
+  description?: string;
+  totalAmount: number;
+  paidAmount: number;
+  dueAmount: number;
+  paymentStatus: 'paid' | 'partial' | 'unpaid';
+  stockPurchase?: StockPurchase;
+  vendorPayable?: VendorPayable;
+}
+
 const paymentColors: Record<string, string> = {
   paid: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   partial: 'bg-amber-50 text-amber-700 border-amber-200',
@@ -38,25 +69,65 @@ const paymentColors: Record<string, string> = {
 };
 
 const StockPurchasesPage: React.FC = () => {
-  const { activeAccountId } = useAccountStore();
+  const { activeAccountId, accounts } = useAccountStore();
   const qc = useQueryClient();
-  const [dateRange, setDateRange] = useState<DateRange>(dateRangePresets().thisMonth);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [dateRange, setDateRange] = useState<DateRange>(dateRangePresets().allTime);
   const [search, setSearch] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
+  const [billKindFilter, setBillKindFilter] = useState<'all' | 'stock' | 'payable'>('all');
   const [selectedVendorFilter, setSelectedVendorFilter] = useState<string>('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
-  // Tab View: 'invoices' | 'ledger'
-  const [activeTab, setActiveTab] = useState<'invoices' | 'ledger'>('invoices');
+  // Tab View: 'invoices' | 'payments' | 'ledger'
+  const initialTab = searchParams.get('tab');
+  const [activeTab, setActiveTab] = useState<'invoices' | 'payments' | 'ledger'>(
+    initialTab === 'payments' || initialTab === 'ledger' ? initialTab : 'invoices'
+  );
+
+  // Sync URL query params if navigating from Vendors/Payments page
+  useEffect(() => {
+    const qTab = searchParams.get('tab');
+    const qVendor = searchParams.get('vendorId');
+    const qPayVendor = searchParams.get('payVendor');
+
+    if (qTab === 'invoices' || qTab === 'payments' || qTab === 'ledger') {
+      setActiveTab(qTab);
+    }
+    if (qVendor) {
+      setLedgerVendorId(qVendor);
+      if (!qTab) setActiveTab('ledger');
+    }
+    if (qPayVendor) {
+      setVendorPayModalTarget(qPayVendor);
+      setIsVendorPaymentModalOpen(true);
+    }
+  }, [searchParams]);
 
   const [viewingPurchase, setViewingPurchase] = useState<StockPurchase | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingPurchase, setEditingPurchase] = useState<StockPurchase | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
 
-  // Single Invoice Record Payment Modal State
-  const [payingPurchase, setPayingPurchase] = useState<StockPurchase | null>(null);
+  // Unified Vendor Payment Modal & Payable Entry Modal State
+  const [isVendorPaymentModalOpen, setIsVendorPaymentModalOpen] = useState(false);
+  const [vendorPayModalTarget, setVendorPayModalTarget] = useState<string | undefined>(undefined);
+  const [isPayableModalOpen, setIsPayableModalOpen] = useState(false);
+  const [editingPayable, setEditingPayable] = useState<VendorPayable | null>(null);
+  const [deletePayableId, setDeletePayableId] = useState<string | null>(null);
+
+  // Single Bill / Invoice Record Payment Modal State (Stock Purchase or General Payable)
+  const [payingBill, setPayingBill] = useState<{
+    kind: 'stock' | 'payable';
+    _id: string;
+    label: string;
+    vendorName: string;
+    date: string;
+    totalAmount: number;
+    paidAmount: number;
+    dueAmount: number;
+  } | null>(null);
   const [paymentAmount, setPaymentAmount] = useState<number>(0);
   const [paymentDate, setPaymentDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [paymentPaidBy, setPaymentPaidBy] = useState<'business' | 'partner'>('business');
@@ -65,30 +136,62 @@ const StockPurchasesPage: React.FC = () => {
   const [referenceNumber, setReferenceNumber] = useState<string>('');
   const [paymentNotes, setPaymentNotes] = useState<string>('');
   const [deletePaymentTarget, setDeletePaymentTarget] = useState<{ purchaseId: string; paymentId: string; amount: number; invoiceNo?: string } | null>(null);
+  const [deleteUnifiedPaymentTarget, setDeleteUnifiedPaymentTarget] = useState<VendorPaymentRecord | null>(null);
 
-  // Vendor Lump-Sum Payment Modal State ("All Due" / Multiple Bills)
-  const [payingVendor, setPayingVendor] = useState<{ vendorId: string; vendorName: string; totalDue: number } | null>(null);
-  const [vendorPayAmount, setVendorPayAmount] = useState<number>(0);
-  const [vendorPayDate, setVendorPayDate] = useState<string>(new Date().toISOString().split('T')[0]);
-  const [vendorPaidBy, setVendorPaidBy] = useState<'business' | 'partner'>('business');
-  const [vendorPaidByPartner, setVendorPaidByPartner] = useState<string>('');
-  const [vendorPayMode, setVendorPayMode] = useState<PaymentMode>('upi');
-  const [vendorPayRef, setVendorPayRef] = useState<string>('');
-  const [vendorPayNotes, setVendorPayNotes] = useState<string>('');
+  // Payments Made Tab Filters
+  const [paySearch, setPaySearch] = useState('');
+  const [payVendorFilter, setPayVendorFilter] = useState('all');
+  const [payPaidByFilter, setPayPaidByFilter] = useState('all');
+  const [payModeFilter, setPayModeFilter] = useState('all');
+  const [payPage, setPayPage] = useState(1);
 
-  // Vendor Ledger Modal / Selected State
-  const [ledgerVendorId, setLedgerVendorId] = useState<string>('');
+  // Ledger Tab State ('all' = All Vendors Combined, or specific vendorId)
+  const [ledgerVendorId, setLedgerVendorId] = useState<string>('all');
+  const [ledgerEntryType, setLedgerEntryType] = useState<'all' | 'debit' | 'credit'>('all');
+  const [ledgerSearch, setLedgerSearch] = useState('');
+  const [popupLedgerVendorId, setPopupLedgerVendorId] = useState<string>('');
   const [isLedgerModalOpen, setIsLedgerModalOpen] = useState<boolean>(false);
 
+  const accountParam = activeAccountId === 'all' ? undefined : activeAccountId;
+
   const params = {
-    accountId: activeAccountId === 'all' ? undefined : activeAccountId,
+    accountId: accountParam,
     startDate: dateRange.startDate,
     endDate: dateRange.endDate,
   };
 
+  // Live all-time Accounts Payable accounting summary (KPI cards & Vendor Outstanding chips)
+  const { data: summaryRes } = useQuery({
+    queryKey: ['accounting-summary', activeAccountId],
+    queryFn: () => stockPurchasesApi.getAccountingSummary({ accountId: accountParam }),
+  });
+
   const { data, isLoading } = useQuery({
     queryKey: ['stock-purchases', params],
     queryFn: () => stockPurchasesApi.list(params),
+  });
+
+  const { data: payablesRes, isLoading: isPayablesLoading } = useQuery({
+    queryKey: ['vendor-payables', params],
+    queryFn: () => stockPurchasesApi.listPayables(params),
+  });
+
+  const vendorPaymentsParams = {
+    accountId: accountParam,
+    vendorId: payVendorFilter === 'all' ? undefined : payVendorFilter,
+    paidBy: payPaidByFilter === 'all' ? undefined : payPaidByFilter,
+    paymentMode: payModeFilter === 'all' ? undefined : payModeFilter,
+    search: paySearch.trim() || undefined,
+    startDate: dateRange.startDate,
+    endDate: dateRange.endDate,
+    page: payPage,
+    limit: 20,
+  };
+
+  const { data: vendorPaymentsRes, isLoading: isPaymentsListLoading } = useQuery({
+    queryKey: ['vendor-payments', vendorPaymentsParams],
+    queryFn: () => stockPurchasesApi.listVendorPayments(vendorPaymentsParams).then((res) => res.data),
+    enabled: activeTab === 'payments',
   });
 
   const { data: vendorsData } = useQuery({ queryKey: ['vendors'], queryFn: () => vendorsApi.list() });
@@ -96,12 +199,14 @@ const StockPurchasesPage: React.FC = () => {
 
   const { data: nextInvoiceRes } = useQuery({
     queryKey: ['next-invoice-number', activeAccountId],
-    queryFn: () => stockPurchasesApi.getNextInvoiceNumber({ accountId: activeAccountId === 'all' ? undefined : activeAccountId }),
+    queryFn: () => stockPurchasesApi.getNextInvoiceNumber({ accountId: accountParam }),
   });
 
   const rawPurchases: StockPurchase[] = data?.data?.data || [];
+  const rawPayables: VendorPayable[] = payablesRes?.data?.data || [];
   const vendors: Vendor[] = vendorsData?.data?.data || [];
   const partners: Partner[] = partnersData?.data?.data || [];
+  const accountingSummary = summaryRes?.data?.data;
 
   // Keep viewingPurchase synced if data updates
   const activeViewingPurchase = useMemo(() => {
@@ -118,22 +223,17 @@ const StockPurchasesPage: React.FC = () => {
     return calculateNextInvoiceNumber(invoices);
   }, [nextInvoiceRes, rawPurchases]);
 
-  // Overall Statistics & Accounts Payable Breakdown
-  const totalInvoiced = useMemo(() => rawPurchases.reduce((s, p) => s + (p.totalAmount || 0), 0), [rawPurchases]);
-  const totalPaid = useMemo(() => {
-    return rawPurchases.reduce((s, p) => {
-      const paid = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
-      return s + paid;
-    }, 0);
-  }, [rawPurchases]);
-
-  const totalDue = useMemo(() => {
-    return rawPurchases.reduce((s, p) => {
-      const paid = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
-      const due = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, (p.totalAmount || 0) - paid);
-      return s + due;
-    }, 0);
-  }, [rawPurchases]);
+  // Overall Statistics (prefer live backend summary across all Stock + Payable bills & Advance credits)
+  const totalInvoiced = accountingSummary?.totalInvoiced ?? (accountingSummary?.totalPurchased ?? rawPurchases.reduce((s, p) => s + (p.totalAmount || 0), 0));
+  const totalPaid = accountingSummary?.totalPaid ?? rawPurchases.reduce((s, p) => {
+    const paid = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
+    return s + paid;
+  }, 0);
+  const totalDue = accountingSummary?.totalDue ?? rawPurchases.reduce((s, p) => {
+    const paid = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
+    const due = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, (p.totalAmount || 0) - paid);
+    return s + due;
+  }, 0);
 
   const totalUnits = useMemo(() => {
     return rawPurchases.reduce((sum, p) => {
@@ -143,105 +243,183 @@ const StockPurchasesPage: React.FC = () => {
     }, 0);
   }, [rawPurchases]);
 
-  const unpaidCount = useMemo(() => rawPurchases.filter(p => p.paymentStatus === 'unpaid').length, [rawPurchases]);
-  const partialCount = useMemo(() => rawPurchases.filter(p => p.paymentStatus === 'partial').length, [rawPurchases]);
-  const paidCount = useMemo(() => rawPurchases.filter(p => p.paymentStatus === 'paid').length, [rawPurchases]);
+  // Combine Stock Purchases + General Vendor Payables into unified Bills list
+  const combinedBills = useMemo<PayableBillSummaryRow[]>(() => {
+    const rows: PayableBillSummaryRow[] = [];
 
-  // Vendor Outstandings Summary
+    for (const p of rawPurchases) {
+      const vend = typeof p.vendor === 'object' ? p.vendor : vendors.find(v => v._id === p.vendor);
+      const vendorId = typeof p.vendor === 'object' ? p.vendor._id : p.vendor;
+      const rowQty = p.totalQuantity || (Array.isArray(p.items) ? p.items.reduce((acc: number, it: any) => acc + (it.quantityPurchased || 0), 0) : 0);
+      const rowUnitPrice = p.purchasePricePerUnit !== undefined && p.purchasePricePerUnit > 0
+        ? p.purchasePricePerUnit
+        : (rowQty > 0 ? Math.round(p.totalAmount / rowQty) : 0);
+      const paidAmt = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
+      const dueAmt = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, p.totalAmount - paidAmt);
+
+      rows.push({
+        kind: 'stock',
+        _id: p._id,
+        date: p.purchaseDate,
+        vendorId: vendorId as string,
+        vendorName: (vend as Vendor)?.name || '—',
+        invoiceNumber: p.vendorInvoiceNumber,
+        categoryOrQtyLabel: `${rowQty}u`,
+        unitPricePaise: rowUnitPrice,
+        description: 'Stock Purchase',
+        totalAmount: p.totalAmount,
+        paidAmount: paidAmt,
+        dueAmount: dueAmt,
+        paymentStatus: p.paymentStatus,
+        stockPurchase: p,
+      });
+    }
+
+    for (const vp of rawPayables) {
+      const vend = typeof vp.vendor === 'object' ? vp.vendor : vendors.find(v => v._id === vp.vendor);
+      const vendorId = typeof vp.vendor === 'object' ? vp.vendor._id : vp.vendor;
+      const paidAmt = vp.paidAmount !== undefined ? vp.paidAmount : (vp.paymentStatus === 'paid' ? vp.totalAmount : 0);
+      const dueAmt = vp.dueAmount !== undefined ? vp.dueAmount : Math.max(0, vp.totalAmount - paidAmt);
+
+      rows.push({
+        kind: 'payable',
+        _id: vp._id,
+        date: vp.payableDate,
+        vendorId: vendorId as string,
+        vendorName: (vend as Vendor)?.name || '—',
+        invoiceNumber: vp.billNumber,
+        categoryOrQtyLabel: vp.category,
+        description: vp.description,
+        totalAmount: vp.totalAmount,
+        paidAmount: paidAmt,
+        dueAmount: dueAmt,
+        paymentStatus: vp.paymentStatus,
+        vendorPayable: vp,
+      });
+    }
+
+    return rows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  }, [rawPurchases, rawPayables, vendors]);
+
+  const unpaidCount = accountingSummary?.unpaidCount ?? combinedBills.filter(p => p.paymentStatus === 'unpaid').length;
+  const partialCount = accountingSummary?.partialCount ?? combinedBills.filter(p => p.paymentStatus === 'partial').length;
+  const paidCount = accountingSummary?.paidCount ?? combinedBills.filter(p => p.paymentStatus === 'paid').length;
+
+  // Vendor Outstandings Summary (using live all-time accountingSummary when available)
   const vendorSummaries = useMemo(() => {
+    if (accountingSummary?.vendors && accountingSummary.vendors.length > 0) {
+      return accountingSummary.vendors.map((v) => ({
+        vendorId: v.vendorId,
+        vendorName: v.vendorName,
+        vendorPhone: v.vendorPhone,
+        totalInvoiced: v.totalDebit ?? v.totalPurchased,
+        totalPaid: v.totalPaid,
+        totalAdvance: v.totalAdvance || 0,
+        totalDue: v.totalDue,
+        netBalance: v.netBalance ?? v.totalDue,
+        billsCount: (v.invoiceCount || 0) + (v.payableCount || 0),
+        dueBillsCount: v.unpaidCount || 0,
+      }));
+    }
+
     const map = new Map<string, {
       vendorId: string;
       vendorName: string;
       vendorPhone?: string;
       totalInvoiced: number;
       totalPaid: number;
+      totalAdvance: number;
       totalDue: number;
+      netBalance: number;
       billsCount: number;
       dueBillsCount: number;
     }>();
 
-    for (const p of rawPurchases) {
-      const vend = typeof p.vendor === 'object' ? p.vendor : vendors.find(v => v._id === p.vendor);
-      const vId = (vend?._id || (typeof p.vendor === 'string' ? p.vendor : 'unknown')) as string;
-      const vName = vend?.name || 'Unknown Vendor';
-      const vPhone = vend?.phone;
-
-      const pTotal = p.totalAmount || 0;
-      const pPaid = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? pTotal : 0);
-      const pDue = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, pTotal - pPaid);
-
-      const existing = map.get(vId) || {
-        vendorId: vId,
-        vendorName: vName,
-        vendorPhone: vPhone,
+    for (const row of combinedBills) {
+      const existing = map.get(row.vendorId) || {
+        vendorId: row.vendorId,
+        vendorName: row.vendorName,
+        vendorPhone: undefined,
         totalInvoiced: 0,
         totalPaid: 0,
+        totalAdvance: 0,
         totalDue: 0,
+        netBalance: 0,
         billsCount: 0,
         dueBillsCount: 0,
       };
-
-      existing.totalInvoiced += pTotal;
-      existing.totalPaid += pPaid;
-      existing.totalDue += pDue;
+      existing.totalInvoiced += row.totalAmount;
+      existing.totalPaid += row.paidAmount;
+      existing.totalDue += row.dueAmount;
+      existing.netBalance += row.dueAmount;
       existing.billsCount += 1;
-      if (pDue > 0) existing.dueBillsCount += 1;
-
-      map.set(vId, existing);
+      if (row.dueAmount > 0) existing.dueBillsCount += 1;
+      map.set(row.vendorId, existing);
     }
 
     return Array.from(map.values()).sort((a, b) => b.totalDue - a.totalDue);
-  }, [rawPurchases, vendors]);
+  }, [accountingSummary, combinedBills]);
 
-  // Set default ledger vendor id if not yet selected
-  const activeLedgerVendorId = useMemo(() => {
-    if (ledgerVendorId) return ledgerVendorId;
-    if (vendorSummaries.length > 0) return vendorSummaries[0].vendorId;
-    return '';
-  }, [ledgerVendorId, vendorSummaries]);
-
-  // Fetch Vendor Ledger Statement for the selected vendor
+  // Fetch Unified Payable Ledger Statement (All Vendors OR Selected Vendor)
   const { data: ledgerRes, isLoading: isLedgerLoading } = useQuery({
-    queryKey: ['vendor-ledger', activeLedgerVendorId, params],
-    queryFn: () => stockPurchasesApi.getVendorLedger(activeLedgerVendorId, params),
-    enabled: !!activeLedgerVendorId,
+    queryKey: ['payable-ledger', ledgerVendorId, ledgerEntryType, ledgerSearch, params],
+    queryFn: () =>
+      stockPurchasesApi.getPayableLedger({
+        accountId: accountParam,
+        vendorId: ledgerVendorId || 'all',
+        entryType: ledgerEntryType,
+        search: ledgerSearch.trim() || undefined,
+        startDate: dateRange.startDate,
+        endDate: dateRange.endDate,
+      }),
+    enabled: activeTab === 'ledger',
+  });
+
+  // Popup single-vendor Ledger query
+  const { data: popupLedgerRes, isLoading: isPopupLedgerLoading } = useQuery({
+    queryKey: ['vendor-ledger', popupLedgerVendorId, accountParam],
+    queryFn: () =>
+      stockPurchasesApi.getVendorLedger(popupLedgerVendorId, {
+        accountId: accountParam,
+      }),
+    enabled: Boolean(popupLedgerVendorId) && isLedgerModalOpen,
   });
 
   const ledgerData = ledgerRes?.data?.data;
+  const popupLedgerData = popupLedgerRes?.data?.data;
 
-  // Filter purchases by search, payment status, and vendor
-  const purchases = useMemo(() => {
-    return rawPurchases.filter(p => {
-      const vend = typeof p.vendor === 'object' ? p.vendor : vendors.find(v => v._id === p.vendor);
-      const vendorName = vend?.name?.toLowerCase() || '';
-      const vendorId = typeof p.vendor === 'object' ? p.vendor._id : p.vendor;
-      const invoiceNo = (p.vendorInvoiceNumber || '').toLowerCase();
+  // Filter unified bills by kind, search, payment status, and vendor
+  const filteredBills = useMemo(() => {
+    return combinedBills.filter(b => {
+      if (billKindFilter !== 'all' && b.kind !== billKindFilter) return false;
+
       const s = search.toLowerCase().trim();
-
-      const matchesSearch = !s || vendorName.includes(s) || invoiceNo.includes(s);
+      const matchesSearch =
+        !s ||
+        b.vendorName.toLowerCase().includes(s) ||
+        (b.invoiceNumber || '').toLowerCase().includes(s) ||
+        (b.description || '').toLowerCase().includes(s) ||
+        (b.categoryOrQtyLabel || '').toLowerCase().includes(s);
 
       let matchesPayment = true;
-      if (paymentFilter === 'paid') matchesPayment = p.paymentStatus === 'paid';
-      else if (paymentFilter === 'partial') matchesPayment = p.paymentStatus === 'partial';
-      else if (paymentFilter === 'unpaid') matchesPayment = p.paymentStatus === 'unpaid';
-      else if (paymentFilter === 'due') {
-        const paid = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
-        const due = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, (p.totalAmount || 0) - paid);
-        matchesPayment = due > 0;
-      }
+      if (paymentFilter === 'paid') matchesPayment = b.paymentStatus === 'paid';
+      else if (paymentFilter === 'partial') matchesPayment = b.paymentStatus === 'partial';
+      else if (paymentFilter === 'unpaid') matchesPayment = b.paymentStatus === 'unpaid';
+      else if (paymentFilter === 'due') matchesPayment = b.dueAmount > 0;
 
-      const matchesVendor = selectedVendorFilter === 'all' || vendorId === selectedVendorFilter;
+      const matchesVendor = selectedVendorFilter === 'all' || b.vendorId === selectedVendorFilter;
 
       return matchesSearch && matchesPayment && matchesVendor;
     });
-  }, [rawPurchases, search, paymentFilter, selectedVendorFilter, vendors]);
+  }, [combinedBills, billKindFilter, search, paymentFilter, selectedVendorFilter]);
 
-  const paginatedPurchases = useMemo(() => {
-    return purchases.slice((page - 1) * pageSize, page * pageSize);
-  }, [purchases, page, pageSize]);
+  const paginatedBills = useMemo(() => {
+    return filteredBills.slice((page - 1) * pageSize, page * pageSize);
+  }, [filteredBills, page, pageSize]);
 
   const { register, handleSubmit, watch, reset, setValue, formState: { errors } } = useForm<FormData>({
     defaultValues: {
+      businessAccount: activeAccountId !== 'all' ? activeAccountId : accounts[0]?._id || '',
       purchaseDate: new Date().toISOString().split('T')[0],
       paymentStatus: 'paid',
       totalQuantity: 1,
@@ -264,12 +442,17 @@ const StockPurchasesPage: React.FC = () => {
 
   const invalidateAll = () => {
     qc.invalidateQueries({ queryKey: ['stock-purchases'] });
+    qc.invalidateQueries({ queryKey: ['vendor-payables'] });
+    qc.invalidateQueries({ queryKey: ['vendor-payments'] });
+    qc.invalidateQueries({ queryKey: ['payable-ledger'] });
     qc.invalidateQueries({ queryKey: ['vendor-ledger'] });
+    qc.invalidateQueries({ queryKey: ['accounting-summary'] });
     qc.invalidateQueries({ queryKey: ['next-invoice-number'] });
     qc.invalidateQueries({ queryKey: ['inventory'] });
     qc.invalidateQueries({ queryKey: ['products'] });
     qc.invalidateQueries({ queryKey: ['expenses'] });
     qc.invalidateQueries({ queryKey: ['partners'] });
+    qc.invalidateQueries({ queryKey: ['partner-balance'] });
     qc.invalidateQueries({ queryKey: ['dashboard'] });
   };
 
@@ -316,15 +499,28 @@ const StockPurchasesPage: React.FC = () => {
     onError: (e: unknown) => toast.error((e as { response?: { data?: { message?: string } } })?.response?.data?.message || 'Error deleting purchase'),
   });
 
-  // Single Invoice Record Payment Mutation
-  const recordPaymentMut = useMutation({
-    mutationFn: ({ id, data }: { id: string; data: any }) => stockPurchasesApi.recordPayment(id, data),
-    onSuccess: (res) => {
+  const deletePayableMut = useMutation({
+    mutationFn: (id: string) => stockPurchasesApi.deletePayable(id),
+    onSuccess: () => {
       invalidateAll();
-      if (activeViewingPurchase && res?.data?.data) {
+      toast.success('Payable entry deleted');
+      setDeletePayableId(null);
+    },
+    onError: (e: unknown) => toast.error((e as { response?: { data?: { message?: string } } })?.response?.data?.message || 'Error deleting payable'),
+  });
+
+  // Single Bill / Invoice Record Payment Mutation (Stock Purchase or General Payable)
+  const recordPaymentMut = useMutation({
+    mutationFn: ({ kind, id, data }: { kind: 'stock' | 'payable'; id: string; data: any }) =>
+      kind === 'payable'
+        ? stockPurchasesApi.recordPayablePayment(id, data)
+        : stockPurchasesApi.recordPayment(id, data),
+    onSuccess: (res: any) => {
+      invalidateAll();
+      if (activeViewingPurchase && res?.data?.data && payingBill?.kind === 'stock') {
         setViewingPurchase(res.data.data);
       }
-      setPayingPurchase(null);
+      setPayingBill(null);
       toast.success('Payment recorded successfully!');
     },
     onError: (e: unknown) => {
@@ -332,21 +528,7 @@ const StockPurchasesPage: React.FC = () => {
     },
   });
 
-  // Vendor Lump-Sum / All Due Payment Mutation
-  const payVendorDueMut = useMutation({
-    mutationFn: ({ vendorId, data }: { vendorId: string; data: any }) =>
-      stockPurchasesApi.payVendorDue(vendorId, data),
-    onSuccess: (res) => {
-      invalidateAll();
-      setPayingVendor(null);
-      toast.success(res?.data?.message || 'Vendor payment applied across due bills successfully!');
-    },
-    onError: (e: unknown) => {
-      toast.error((e as { response?: { data?: { message?: string } } })?.response?.data?.message || 'Error recording vendor payment');
-    },
-  });
-
-  // Delete Payment Mutation
+  // Delete single sub-payment inside an invoice modal
   const deletePaymentMut = useMutation({
     mutationFn: ({ purchaseId, paymentId }: { purchaseId: string; paymentId: string }) =>
       stockPurchasesApi.deletePayment(purchaseId, paymentId),
@@ -363,11 +545,40 @@ const StockPurchasesPage: React.FC = () => {
     },
   });
 
+  // Delete consolidated VendorPayment batch
+  const deleteUnifiedPaymentMut = useMutation({
+    mutationFn: async (target: VendorPaymentRecord): Promise<void> => {
+      if (target.source === 'vendor_payment') {
+        await stockPurchasesApi.deleteVendorPayment(target._id);
+        return;
+      }
+      if (target.purchaseId && target.embeddedPaymentId) {
+        await stockPurchasesApi.deletePayment(target.purchaseId, target.embeddedPaymentId);
+        return;
+      }
+      throw new Error('Cannot delete direct bill mark');
+    },
+    onSuccess: () => {
+      invalidateAll();
+      setDeleteUnifiedPaymentTarget(null);
+      toast.success('Payment reversed & bill due balances restored');
+    },
+    onError: (e: unknown) => {
+      toast.error((e as { response?: { data?: { message?: string } } })?.response?.data?.message || 'Failed to delete payment');
+    },
+  });
+
   const onSubmit = (d: FormData) => {
     if (isSubmittingRef.current || createMut.isPending || updateMut.isPending) return;
 
     if (!d.totalQuantity || d.totalQuantity <= 0) {
       toast.error('Please enter a valid total quantity');
+      return;
+    }
+
+    const resolvedAcc = activeAccountId !== 'all' ? activeAccountId : d.businessAccount || accounts[0]?._id;
+    if (!resolvedAcc) {
+      toast.error('Please select a Business Account (GSTIN)');
       return;
     }
 
@@ -388,7 +599,7 @@ const StockPurchasesPage: React.FC = () => {
       totalAmount: rupeesToPaise(calculatedTotal),
       paymentStatus: d.paymentStatus,
       notes: d.notes || '',
-      businessAccount: activeAccountId === 'all' ? undefined : activeAccountId,
+      businessAccount: resolvedAcc,
     };
 
     if (editingPurchase) updateMut.mutate({ id: editingPurchase._id, d: payload });
@@ -402,7 +613,11 @@ const StockPurchasesPage: React.FC = () => {
       ? paiseToRupees(p.purchasePricePerUnit)
       : (parsedQty > 0 ? paiseToRupees(Math.round(p.totalAmount / parsedQty)) : 0);
 
+    const rawAcc = p.businessAccount;
+    const accStr = typeof rawAcc === 'object' && rawAcc ? (rawAcc as any)._id : String(rawAcc || '');
+
     reset({
+      businessAccount: accStr,
       purchaseDate: p.purchaseDate.split('T')[0],
       vendor: typeof p.vendor === 'string' ? p.vendor : (p.vendor as Vendor)._id,
       vendorInvoiceNumber: p.vendorInvoiceNumber || '',
@@ -422,7 +637,7 @@ const StockPurchasesPage: React.FC = () => {
     let autoInvoice = nextSequenceNumber;
     try {
       const res = await stockPurchasesApi.getNextInvoiceNumber({
-        accountId: activeAccountId === 'all' ? undefined : activeAccountId,
+        accountId: accountParam,
       });
       if (res?.data?.data?.nextInvoiceNumber) {
         autoInvoice = res.data.data.nextInvoiceNumber;
@@ -432,7 +647,9 @@ const StockPurchasesPage: React.FC = () => {
     }
 
     reset({
+      businessAccount: activeAccountId !== 'all' ? activeAccountId : accounts[0]?._id || '',
       purchaseDate: new Date().toISOString().split('T')[0],
+      vendor: selectedVendorFilter !== 'all' ? selectedVendorFilter : vendors[0]?._id || '',
       paymentStatus: 'unpaid',
       totalQuantity: 1,
       purchasePricePerUnit: 0,
@@ -445,11 +662,20 @@ const StockPurchasesPage: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const openRecordPayment = (p: StockPurchase) => {
-    setPayingPurchase(p);
-    const paid = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
-    const due = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, p.totalAmount - paid);
-    setPaymentAmount(paiseToRupees(due));
+  const openRecordBillPayment = (row: PayableBillSummaryRow) => {
+    setPayingBill({
+      kind: row.kind,
+      _id: row._id,
+      label: row.kind === 'stock'
+        ? `Invoice #${row.invoiceNumber || row._id.slice(-6)}`
+        : `${row.categoryOrQtyLabel}${row.invoiceNumber ? ` #${row.invoiceNumber}` : ''}`,
+      vendorName: row.vendorName,
+      date: row.date,
+      totalAmount: row.totalAmount,
+      paidAmount: row.paidAmount,
+      dueAmount: row.dueAmount,
+    });
+    setPaymentAmount(paiseToRupees(row.dueAmount));
     setPaymentDate(new Date().toISOString().split('T')[0]);
     setPaymentPaidBy('business');
     setPaidByPartner('');
@@ -458,42 +684,38 @@ const StockPurchasesPage: React.FC = () => {
     setPaymentNotes('');
   };
 
-  const openPayVendor = (v: { vendorId: string; vendorName: string; totalDue: number }) => {
-    setPayingVendor(v);
-    setVendorPayAmount(paiseToRupees(v.totalDue));
-    setVendorPayDate(new Date().toISOString().split('T')[0]);
-    setVendorPaidBy('business');
-    setVendorPaidByPartner('');
-    setVendorPayMode('upi');
-    setVendorPayRef('');
-    setVendorPayNotes('');
+  const openPayVendor = (v?: { vendorId: string }) => {
+    setVendorPayModalTarget(
+      v?.vendorId || (selectedVendorFilter !== 'all' ? selectedVendorFilter : undefined)
+    );
+    setIsVendorPaymentModalOpen(true);
   };
 
-  const openLedgerForVendor = (vId: string) => {
-    setLedgerVendorId(vId);
+  const openLedgerPopupForVendor = (vId: string) => {
+    setPopupLedgerVendorId(vId);
     setIsLedgerModalOpen(true);
   };
 
-  const handleConfirmInvoicePayment = () => {
-    if (!payingPurchase) return;
-    const paid = payingPurchase.paidAmount !== undefined ? payingPurchase.paidAmount : (payingPurchase.paymentStatus === 'paid' ? payingPurchase.totalAmount : 0);
-    const maxDueRupees = paiseToRupees(payingPurchase.dueAmount !== undefined ? payingPurchase.dueAmount : Math.max(0, payingPurchase.totalAmount - paid));
+  const handleConfirmBillPayment = () => {
+    if (!payingBill) return;
+    const maxDueRupees = paiseToRupees(payingBill.dueAmount);
 
     if (!paymentAmount || paymentAmount <= 0) {
       toast.error('Please enter a valid payment amount greater than ₹0');
       return;
     }
     if (paymentAmount > maxDueRupees) {
-      toast.error(`Payment amount cannot exceed remaining due of ${formatCurrency(rupeesToPaise(maxDueRupees))}`);
+      toast.error(`Payment amount cannot exceed remaining due of ${formatCurrency(payingBill.dueAmount)}`);
       return;
     }
     if (paymentPaidBy === 'partner' && !paidByPartner) {
-      toast.error('Please select which partner / person paid for this purchase');
+      toast.error('Please select which partner / person paid for this bill');
       return;
     }
 
     recordPaymentMut.mutate({
-      id: payingPurchase._id,
+      kind: payingBill.kind,
+      id: payingBill._id,
       data: {
         amount: rupeesToPaise(paymentAmount),
         paymentDate,
@@ -506,81 +728,161 @@ const StockPurchasesPage: React.FC = () => {
     });
   };
 
-  const handleConfirmVendorPayment = () => {
-    if (!payingVendor) return;
-    const maxDueRupees = paiseToRupees(payingVendor.totalDue);
+  const handleExportPaymentsCsv = () => {
+    const list = vendorPaymentsRes?.payments || [];
+    if (list.length === 0) {
+      toast.error('No payment entries available to export');
+      return;
+    }
+    const headers = ['Date', 'Voucher #', 'Vendor', 'Amount Paid (INR)', 'Paid By', 'Mode', 'UTR / Reference', 'Applied To Bills', 'Notes'];
+    const rows = list.map((p) => {
+      const payer = p.paidBy === 'partner' && p.paidByPartner?.name ? `Partner: ${p.paidByPartner.name}` : 'Business Account';
+      const allocs = (p.allocations || []).map((a) => `#${a.invoiceNumber || a.targetId.slice(-4)} (₹${(a.amount / 100).toFixed(2)})`).join('; ');
+      const appliedStr = p.unallocatedAmount > 0 ? `${allocs ? allocs + '; ' : ''}Advance ₹${(p.unallocatedAmount / 100).toFixed(2)}` : allocs;
+      return [
+        p.paymentDate.split('T')[0],
+        p.paymentNumber || '',
+        p.vendor?.name || 'Vendor',
+        (p.amount / 100).toFixed(2),
+        payer,
+        p.paymentMode.toUpperCase(),
+        p.referenceNumber || '',
+        appliedStr,
+        p.notes || '',
+      ]
+        .map((val) => `"${String(val).replace(/"/g, '""')}"`)
+        .join(',');
+    });
+    const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vendor_payments_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success('Vendor payments CSV downloaded!');
+  };
 
-    if (!vendorPayAmount || vendorPayAmount <= 0) {
-      toast.error('Please enter a valid payment amount greater than ₹0');
+  const handleExportLedgerCsv = () => {
+    if (!ledgerData || !ledgerData.entries.length) {
+      toast.error('No ledger entries to export');
       return;
     }
-    if (vendorPayAmount > maxDueRupees) {
-      toast.error(`Payment amount cannot exceed total vendor due of ${formatCurrency(payingVendor.totalDue)}`);
-      return;
-    }
-    if (vendorPaidBy === 'partner' && !vendorPaidByPartner) {
-      toast.error('Please select which partner / person paid for this vendor payment');
-      return;
-    }
+    const headers = ['Date', 'Vendor', 'Type', 'Voucher / Inv #', 'Particulars', 'Paid By', 'Debit (INR)', 'Credit (INR)', 'Running Balance (INR)'];
+    const rows = ledgerData.entries.map((e) => {
+      const pName =
+        e.type === 'debit'
+          ? ''
+          : e.paidBy === 'partner' && e.paidByPartner
+          ? (typeof e.paidByPartner === 'object' ? (e.paidByPartner as Partner).name : 'Partner')
+          : 'Business Account';
+      return [
+        e.date.split('T')[0],
+        e.vendorName || ledgerData.vendor.name,
+        e.type.toUpperCase(),
+        e.invoiceNumber || e.paymentNumber || '',
+        e.description,
+        pName,
+        e.debit > 0 ? (e.debit / 100).toFixed(2) : '0.00',
+        e.credit > 0 ? (e.credit / 100).toFixed(2) : '0.00',
+        (e.runningBalance / 100).toFixed(2),
+      ]
+        .map((val) => `"${String(val).replace(/"/g, '""')}"`)
+        .join(',');
+    });
+    const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `payable_ledger_${ledgerVendorId}_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success('Payable ledger CSV downloaded!');
+  };
 
-    payVendorDueMut.mutate({
-      vendorId: payingVendor.vendorId,
-      data: {
-        amount: rupeesToPaise(vendorPayAmount),
-        paymentDate: vendorPayDate,
-        paidBy: vendorPaidBy,
-        paymentMode: vendorPayMode,
-        paidByPartner: vendorPaidBy === 'partner' ? vendorPaidByPartner : undefined,
-        referenceNumber: vendorPayRef.trim() || undefined,
-        notes: vendorPayNotes.trim() || undefined,
-      },
+  const switchTab = (next: 'invoices' | 'payments' | 'ledger') => {
+    setActiveTab(next);
+    setSearchParams((prev) => {
+      const nextParams = new URLSearchParams(prev);
+      nextParams.set('tab', next);
+      return nextParams;
     });
   };
 
   return (
     <div className="space-y-6">
       {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900 tracking-tight flex items-center gap-2">
-            Stock Purchases & Vendor Ledger
+          <h1 className="text-2xl font-bold text-gray-900 tracking-tight flex items-center gap-2 flex-wrap">
+            Stock Purchases &amp; Vendor Ledger
             <span className="text-xs px-2.5 py-0.5 rounded-full font-semibold bg-primary-50 text-primary-700 border border-primary-200">
               Accounts Payable
             </span>
           </h1>
           <p className="text-sm text-gray-500 mt-1">
-            Track purchase bills (Debits), record supplier payments (Credits by person/bank), and maintain vendor ledgers.
+            Track purchase &amp; payable bills (Debits), record date-wise vendor payments (e.g. ₹10,000 Credits), and view unified Khaata ledgers.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* View Tab Switcher: Invoices vs Ledger */}
-          <div className="bg-gray-100 p-1 rounded-xl flex items-center border border-gray-200 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* View Tab Switcher: Bills / Payments Made / Payable Ledger */}
+          <div className="bg-gray-100 p-1 rounded-xl flex items-center border border-gray-200 shrink-0 overflow-x-auto">
             <button
-              onClick={() => setActiveTab('invoices')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 ${
+              onClick={() => switchTab('invoices')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'invoices'
                   ? 'bg-white text-gray-900 shadow-xs'
                   : 'text-gray-600 hover:text-gray-900'
               }`}
             >
-              <FileText className="w-3.5 h-3.5" /> Bills / Invoices
+              <FileText className="w-3.5 h-3.5" /> Bills &amp; Payables
             </button>
             <button
-              onClick={() => setActiveTab('ledger')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 ${
+              onClick={() => switchTab('payments')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                activeTab === 'payments'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              <Wallet className="w-3.5 h-3.5" /> Payments Made
+            </button>
+            <button
+              onClick={() => switchTab('ledger')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'ledger'
                   ? 'bg-white text-gray-900 shadow-xs'
                   : 'text-gray-600 hover:text-gray-900'
               }`}
             >
-              <BookOpen className="w-3.5 h-3.5" /> Vendor Ledger (Khaata)
+              <BookOpen className="w-3.5 h-3.5" /> Payable Ledger (Khaata)
             </button>
           </div>
 
           <button
+            type="button"
+            onClick={() => openPayVendor()}
+            className="btn-primary bg-emerald-600 hover:bg-emerald-700 shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm shadow-sm cursor-pointer"
+          >
+            <CreditCard className="w-4 h-4" /> + Add Payment
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setEditingPayable(null);
+              setIsPayableModalOpen(true);
+            }}
+            className="px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            title="Add non-stock supplier payable (Boxes, Stickers, Bottles, Opening Due)"
+          >
+            <Receipt className="w-4 h-4" /> + Add Payable
+          </button>
+
+          <button
             onClick={openAdd}
-            className="btn-primary shrink-0 inline-flex items-center gap-2 px-4 py-2 text-sm shadow-sm hover:shadow"
+            className="btn-primary shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm shadow-sm hover:shadow cursor-pointer"
           >
             <Plus className="w-4 h-4" /> Add Bill
             {nextSequenceNumber && (
@@ -594,7 +896,7 @@ const StockPurchasesPage: React.FC = () => {
 
       {/* Accounting KPI Summary Cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        {/* Total Invoiced (Debits) */}
+        {/* Total Invoiced / Payable (Debits) */}
         <div className="card p-4 flex items-center gap-3.5 border-l-4 border-l-blue-500">
           <div className="w-10 h-10 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
             <Receipt className="w-5 h-5" />
@@ -605,7 +907,9 @@ const StockPurchasesPage: React.FC = () => {
               <span className="text-[10px] font-bold px-1.5 py-0.2 bg-blue-100 text-blue-700 rounded">DEBIT</span>
             </div>
             <p className="text-xl font-bold text-gray-900 mt-0.5">{formatCurrency(totalInvoiced)}</p>
-            <p className="text-[11px] text-gray-400 mt-0.5">{rawPurchases.length} bills · {totalUnits.toLocaleString()} units</p>
+            <p className="text-[11px] text-gray-400 mt-0.5">
+              {accountingSummary?.totalPurchases ?? rawPurchases.length} stock · {accountingSummary?.totalPayablesCount ?? rawPayables.length} other · {totalUnits.toLocaleString()}u
+            </p>
           </div>
         </div>
 
@@ -622,6 +926,7 @@ const StockPurchasesPage: React.FC = () => {
             <p className="text-xl font-bold text-emerald-700 mt-0.5">{formatCurrency(totalPaid)}</p>
             <p className="text-[11px] text-emerald-600 font-medium mt-0.5">
               {paidCount} paid · {partialCount} partial
+              {(accountingSummary?.totalAdvanceCredit || 0) > 0 && ` · Adv ${formatCurrency(accountingSummary?.totalAdvanceCredit || 0)}`}
             </p>
           </div>
         </div>
@@ -686,6 +991,7 @@ const StockPurchasesPage: React.FC = () => {
             {vendorSummaries.map(v => {
               const isSelected = selectedVendorFilter === v.vendorId;
               const hasDue = v.totalDue > 0;
+              const hasAdv = v.netBalance < 0;
               return (
                 <div
                   key={v.vendorId}
@@ -698,13 +1004,17 @@ const StockPurchasesPage: React.FC = () => {
                       setSelectedVendorFilter(isSelected ? 'all' : v.vendorId);
                       setPage(1);
                     }}
-                    className="flex items-center gap-1.5 hover:underline text-left"
-                    title="Click to filter purchases by this vendor"
+                    className="flex items-center gap-1.5 hover:underline text-left cursor-pointer"
+                    title="Click to filter bills by this vendor"
                   >
                     <span className="font-bold text-gray-900">{v.vendorName}</span>
                     {hasDue ? (
                       <span className="px-2 py-0.5 rounded-full font-bold bg-rose-100 text-rose-700 text-[11px]">
                         Due: {formatCurrency(v.totalDue)}
+                      </span>
+                    ) : hasAdv ? (
+                      <span className="px-2 py-0.5 rounded-full font-bold bg-indigo-100 text-indigo-700 text-[11px]">
+                        Adv Credit: {formatCurrency(Math.abs(v.netBalance))}
                       </span>
                     ) : (
                       <span className="px-1.5 py-0.5 rounded-full font-medium bg-emerald-100 text-emerald-700 text-[10px]">
@@ -717,23 +1027,25 @@ const StockPurchasesPage: React.FC = () => {
                   <div className="flex items-center gap-1 pl-1 border-l border-gray-200">
                     {/* View Ledger Button */}
                     <button
-                      onClick={() => openLedgerForVendor(v.vendorId)}
-                      className="p-1 px-1.5 rounded-md text-[11px] font-semibold text-primary-700 hover:bg-primary-50 transition-colors flex items-center gap-1 border border-primary-200"
+                      onClick={() => openLedgerPopupForVendor(v.vendorId)}
+                      className="p-1 px-1.5 rounded-md text-[11px] font-semibold text-primary-700 hover:bg-primary-50 transition-colors flex items-center gap-1 border border-primary-200 cursor-pointer"
                       title="Open full Ledger statement (Debit / Credit / Balance)"
                     >
                       <BookOpen className="w-3 h-3 text-primary-600" /> Ledger
                     </button>
 
-                    {/* Pay Due Button (All Due Lump-sum) */}
-                    {hasDue && (
-                      <button
-                        onClick={() => openPayVendor({ vendorId: v.vendorId, vendorName: v.vendorName, totalDue: v.totalDue })}
-                        className="p-1 px-2 rounded-md text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 transition-colors flex items-center gap-1 border border-emerald-300"
-                        title={`Pay against total due of ${formatCurrency(v.totalDue)}`}
-                      >
-                        <CreditCard className="w-3 h-3" /> Pay Due
-                      </button>
-                    )}
+                    {/* Pay Vendor Button */}
+                    <button
+                      onClick={() => openPayVendor({ vendorId: v.vendorId })}
+                      className={`p-1 px-2 rounded-md text-[11px] font-bold transition-colors flex items-center gap-1 border cursor-pointer ${
+                        hasDue
+                          ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-300'
+                          : 'text-gray-600 bg-gray-50 hover:bg-gray-100 border-gray-200'
+                      }`}
+                      title={hasDue ? `Pay against due of ${formatCurrency(v.totalDue)}` : 'Record advance payment to vendor'}
+                    >
+                      <CreditCard className="w-3 h-3" /> {hasDue ? 'Pay Due' : 'Pay Adv'}
+                    </button>
                   </div>
                 </div>
               );
@@ -742,23 +1054,33 @@ const StockPurchasesPage: React.FC = () => {
         </div>
       )}
 
-      {/* VIEW TAB 1: INVOICES TABLE */}
+      {/* VIEW TAB 1: UNIFIED BILLS & PAYABLES TABLE */}
       {activeTab === 'invoices' && (
         <div className="space-y-4">
           {/* Filter and Date Bar */}
           <div className="card p-4 space-y-3">
             <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
-              <div className="flex flex-1 flex-col sm:flex-row gap-3 max-w-2xl">
-                <div className="relative flex-1">
+              <div className="flex flex-1 flex-col sm:flex-row gap-2.5 flex-wrap">
+                <div className="relative flex-1 min-w-[180px]">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
                   <input
                     type="text"
-                    placeholder="Search vendor name, invoice #..."
+                    placeholder="Search vendor, bill #, category..."
                     value={search}
                     onChange={e => { setSearch(e.target.value); setPage(1); }}
                     className="input pl-9"
                   />
                 </div>
+
+                <select
+                  value={billKindFilter}
+                  onChange={e => { setBillKindFilter(e.target.value as 'all' | 'stock' | 'payable'); setPage(1); }}
+                  className="select sm:w-40"
+                >
+                  <option value="all">All Bill Types ({combinedBills.length})</option>
+                  <option value="stock">Stock Bills ({rawPurchases.length})</option>
+                  <option value="payable">Other Payables ({rawPayables.length})</option>
+                </select>
 
                 <select
                   value={paymentFilter}
@@ -791,316 +1113,636 @@ const StockPurchasesPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Filter Summary Status */}
-            {purchases.length > 0 && (
+            {filteredBills.length > 0 && (
               <TableSummaryStatus
                 page={page}
-                total={purchases.length}
+                total={filteredBills.length}
                 pageSize={pageSize}
-                itemName="purchases"
+                itemName="bills"
               />
             )}
           </div>
 
-          {/* Main Purchases Table */}
+          {/* Unified Bills & Payables Table */}
           <div className="card overflow-hidden">
-            {isLoading ? (
+            {isLoading || isPayablesLoading ? (
               <LoadingSpinner />
-            ) : purchases.length === 0 ? (
+            ) : filteredBills.length === 0 ? (
               <EmptyState
-                title="No purchases found"
-                description="Add your first stock purchase to intake total quantity and track costs."
+                title="No bills or payables found"
+                description="Add a stock purchase bill or general supplier payable entry to track accounts payable."
                 icon={<TruckIcon className="w-12 h-12 text-gray-400" />}
                 action={
-                  <button onClick={openAdd} className="btn-primary mt-3">
-                    <Plus className="w-4 h-4 mr-1" /> Add Stock Purchase
+                  <div className="flex gap-2 mt-3 justify-center">
+                    <button onClick={openAdd} className="btn-primary">
+                      <Plus className="w-4 h-4 mr-1" /> Add Stock Bill
+                    </button>
+                    <button
+                      onClick={() => { setEditingPayable(null); setIsPayableModalOpen(true); }}
+                      className="btn-secondary"
+                    >
+                      <Receipt className="w-4 h-4 mr-1" /> Add Payable
+                    </button>
+                  </div>
+                }
+              />
+            ) : (
+              <>
+                <div className="table-container">
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th>Vendor (Khaata)</th>
+                        <th className="hidden sm:table-cell">Bill / Invoice #</th>
+                        <th>Qty / Category</th>
+                        <th className="hidden md:table-cell text-right">Rate / Particulars</th>
+                        <th className="text-right">Bill Total (Dr)</th>
+                        <th className="text-right">Paid (Cr)</th>
+                        <th className="text-right">Due Balance</th>
+                        <th className="text-center">Status</th>
+                        <th className="text-right pr-3">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {paginatedBills.map(row => {
+                        const hasDue = row.dueAmount > 0;
+                        const isStock = row.kind === 'stock';
+
+                        return (
+                          <tr key={`${row.kind}-${row._id}`} className="transition-colors hover:bg-gray-50/80">
+                            <td className="whitespace-nowrap font-medium text-gray-900 align-middle text-[11px] sm:text-xs">
+                              <div className="flex items-center gap-1">
+                                <Calendar className="w-3 h-3 text-gray-400 sm:inline hidden" />
+                                <span>{formatDate(row.date)}</span>
+                              </div>
+                            </td>
+
+                            <td className="align-middle">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-semibold text-gray-900 text-xs truncate max-w-[130px] sm:max-w-none">
+                                  {row.vendorName}
+                                </span>
+                                {row.vendorId && (
+                                  <button
+                                    onClick={() => openLedgerPopupForVendor(row.vendorId)}
+                                    className="text-[10px] text-primary-600 hover:text-primary-800 p-0.5 rounded hover:bg-primary-50 transition-colors cursor-pointer"
+                                    title="View Vendor Accounting Ledger"
+                                  >
+                                    <BookOpen className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                              <div className="sm:hidden font-mono text-[10px] text-gray-400">
+                                {row.invoiceNumber ? `#${row.invoiceNumber}` : ''}
+                              </div>
+                            </td>
+
+                            <td className="hidden sm:table-cell align-middle font-mono text-xs">
+                              {row.invoiceNumber ? (
+                                <span className="inline-block px-2 py-0.5 bg-gray-100 rounded text-gray-700 font-semibold">
+                                  #{row.invoiceNumber}
+                                </span>
+                              ) : (
+                                <span className="text-gray-400">—</span>
+                              )}
+                            </td>
+
+                            <td className="align-middle">
+                              {isStock ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-primary-50 text-primary-700 border border-primary-200">
+                                  {row.categoryOrQtyLabel}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                  {row.categoryOrQtyLabel}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="hidden md:table-cell text-right align-middle font-medium text-gray-700 text-xs">
+                              {isStock && row.unitPricePaise !== undefined ? (
+                                formatCurrency(row.unitPricePaise)
+                              ) : (
+                                <span className="text-gray-600 truncate max-w-[180px] inline-block" title={row.description}>
+                                  {row.description}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="text-right align-middle font-bold text-gray-900 text-xs sm:text-sm">
+                              {formatCurrency(row.totalAmount)}
+                            </td>
+
+                            <td className="text-right align-middle font-semibold text-emerald-700 text-xs sm:text-sm">
+                              {formatCurrency(row.paidAmount)}
+                            </td>
+
+                            <td className="text-right align-middle font-bold text-xs sm:text-sm">
+                              {hasDue ? (
+                                <span className="text-rose-600 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
+                                  {formatCurrency(row.dueAmount)}
+                                </span>
+                              ) : (
+                                <span className="text-emerald-600 text-xs font-medium flex items-center justify-end gap-1">
+                                  <Check className="w-3.5 h-3.5" /> ₹0.00
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="text-center align-middle">
+                              <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] sm:text-xs font-semibold capitalize border ${paymentColors[row.paymentStatus] || 'bg-gray-100 text-gray-800'}`}>
+                                {row.paymentStatus}
+                              </span>
+                            </td>
+
+                            <td className="text-right pr-3 align-middle">
+                              <div className="flex items-center justify-end gap-1">
+                                {hasDue ? (
+                                  <button
+                                    onClick={() => openRecordBillPayment(row)}
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-300 text-xs font-semibold inline-flex items-center gap-1 transition-colors shadow-xs cursor-pointer"
+                                    title="Record Payment against this bill"
+                                  >
+                                    <CreditCard className="w-3.5 h-3.5" /> Pay
+                                  </button>
+                                ) : (
+                                  <button
+                                    onClick={() => isStock && row.stockPurchase && setViewingPurchase(row.stockPurchase)}
+                                    className="px-2 py-1 rounded-lg bg-gray-50 text-gray-400 hover:text-emerald-700 text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
+                                    title="Paid in full"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Paid
+                                  </button>
+                                )}
+
+                                {isStock && row.stockPurchase ? (
+                                  <>
+                                    <button
+                                      onClick={() => setViewingPurchase(row.stockPurchase!)}
+                                      className="p-1.5 rounded-lg hover:bg-primary-50 text-gray-400 hover:text-primary-600 transition-colors cursor-pointer"
+                                      title="View Invoice & Payment Ledger"
+                                    >
+                                      <Eye className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      onClick={() => openEdit(row.stockPurchase!)}
+                                      className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition-colors cursor-pointer"
+                                      title="Edit Purchase"
+                                    >
+                                      <Edit2 className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      onClick={() => setDeleteId(row._id)}
+                                      className="p-1.5 rounded-lg hover:bg-red-50 text-gray-400 hover:text-red-600 transition-colors cursor-pointer"
+                                      title="Delete Purchase"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      onClick={() => {
+                                        if (row.vendorPayable) {
+                                          setEditingPayable(row.vendorPayable);
+                                          setIsPayableModalOpen(true);
+                                        }
+                                      }}
+                                      className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition-colors cursor-pointer"
+                                      title="Edit Payable Entry"
+                                    >
+                                      <Edit2 className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      onClick={() => setDeletePayableId(row._id)}
+                                      className="p-1.5 rounded-lg hover:bg-red-50 text-gray-400 hover:text-red-600 transition-colors cursor-pointer"
+                                      title="Delete Payable Entry"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <Pagination
+                  page={page}
+                  total={filteredBills.length}
+                  pageSize={pageSize}
+                  pageSizeOptions={[10, 25, 50, 100]}
+                  itemName="bills"
+                  onPageChange={setPage}
+                  onPageSizeChange={setPageSize}
+                />
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* VIEW TAB 2: DATE-WISE VENDOR PAYMENTS MADE */}
+      {activeTab === 'payments' && (
+        <div className="space-y-4">
+          {/* Summary Banner */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="card p-4 border-l-4 border-l-emerald-500">
+              <span className="text-xs text-gray-500 font-semibold uppercase">Total Paid in Period</span>
+              <p className="text-xl font-bold text-emerald-700 mt-1">
+                {formatCurrency(vendorPaymentsRes?.summary?.totalPaidAmount || 0)}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">
+                {vendorPaymentsRes?.summary?.paymentCount || 0} payment transactions
+              </p>
+            </div>
+            <div className="card p-4 border-l-4 border-l-blue-500">
+              <span className="text-xs text-gray-500 font-semibold uppercase">Paid by Business Account</span>
+              <p className="text-xl font-bold text-blue-700 mt-1">
+                {formatCurrency(vendorPaymentsRes?.summary?.businessPaidAmount || 0)}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">Bank / Current Account / Cash</p>
+            </div>
+            <div className="card p-4 border-l-4 border-l-amber-500">
+              <span className="text-xs text-gray-500 font-semibold uppercase">Paid by Partners (Out-of-Pocket)</span>
+              <p className="text-xl font-bold text-amber-700 mt-1">
+                {formatCurrency(vendorPaymentsRes?.summary?.partnerPaidAmount || 0)}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">Auto-tracked in Partner Settlements</p>
+            </div>
+          </div>
+
+          {/* Filter Toolbar */}
+          <div className="card p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
+              <div className="flex flex-1 flex-wrap gap-2.5">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                  <input
+                    type="text"
+                    placeholder="Search vendor, voucher, UTR, bill #..."
+                    value={paySearch}
+                    onChange={(e) => { setPaySearch(e.target.value); setPayPage(1); }}
+                    className="input pl-9"
+                  />
+                </div>
+
+                <select
+                  value={payVendorFilter}
+                  onChange={(e) => { setPayVendorFilter(e.target.value); setPayPage(1); }}
+                  className="select sm:w-44"
+                >
+                  <option value="all">All Vendors</option>
+                  {vendors.map((v) => (
+                    <option key={v._id} value={v._id}>
+                      {v.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={payPaidByFilter}
+                  onChange={(e) => { setPayPaidByFilter(e.target.value); setPayPage(1); }}
+                  className="select sm:w-36"
+                >
+                  <option value="all">All Sources</option>
+                  <option value="business">Business Only</option>
+                  <option value="partner">Partner Only</option>
+                </select>
+
+                <select
+                  value={payModeFilter}
+                  onChange={(e) => { setPayModeFilter(e.target.value); setPayPage(1); }}
+                  className="select sm:w-36"
+                >
+                  <option value="all">All Modes</option>
+                  <option value="upi">UPI</option>
+                  <option value="bank_transfer">Bank Transfer</option>
+                  <option value="cash">Cash</option>
+                  <option value="cheque">Cheque</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <DateRangePicker value={dateRange} onChange={(r) => { setDateRange(r); setPayPage(1); }} />
+                <button
+                  type="button"
+                  onClick={handleExportPaymentsCsv}
+                  className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-gray-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export CSV
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Date-wise Payments Table */}
+          <div className="card overflow-hidden">
+            {isPaymentsListLoading ? (
+              <LoadingSpinner />
+            ) : !vendorPaymentsRes || vendorPaymentsRes.payments.length === 0 ? (
+              <EmptyState
+                title="No vendor payments recorded yet"
+                description="Click '+ Add Payment' to record a payment (e.g. ₹10,000 paid on a specific date to a vendor)."
+                icon={<Wallet className="w-12 h-12 text-gray-400" />}
+                action={
+                  <button
+                    onClick={() => openPayVendor()}
+                    className="btn-primary bg-emerald-600 hover:bg-emerald-700 mt-3"
+                  >
+                    <Plus className="w-4 h-4 mr-1" /> Record First Vendor Payment
                   </button>
                 }
               />
             ) : (
               <>
                 <div className="table-container">
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>Date</th>
-                      <th>Vendor (Khaata)</th>
-                      <th className="hidden sm:table-cell">Invoice #</th>
-                      <th className="text-center sm:text-left">Qty</th>
-                      <th className="hidden md:table-cell text-right">Price / Unit</th>
-                      <th className="text-right">Bill Total (Dr)</th>
-                      <th className="text-right">Paid (Cr)</th>
-                      <th className="text-right">Due Balance</th>
-                      <th className="text-center">Status</th>
-                      <th className="text-right pr-3">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {paginatedPurchases.map(p => {
-                      const vend = typeof p.vendor === 'object' ? p.vendor : vendors.find(v => v._id === p.vendor);
-                      const vendorId = typeof p.vendor === 'object' ? p.vendor._id : p.vendor;
-                      const rowQty = p.totalQuantity || (Array.isArray(p.items) ? p.items.reduce((acc: number, it: any) => acc + (it.quantityPurchased || 0), 0) : 0);
-                      const rowUnitPrice = p.purchasePricePerUnit !== undefined && p.purchasePricePerUnit > 0
-                        ? p.purchasePricePerUnit
-                        : (rowQty > 0 ? Math.round(p.totalAmount / rowQty) : 0);
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Payment Date</th>
+                        <th>Voucher / Ref</th>
+                        <th>Vendor</th>
+                        <th>Paid By &amp; Mode</th>
+                        <th>Applied To / Bill Allocations</th>
+                        <th className="text-right">Amount Paid (Cr)</th>
+                        <th className="text-right pr-3">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {vendorPaymentsRes.payments.map((pay) => {
+                        const isPartner = pay.paidBy === 'partner' && Boolean(pay.paidByPartner?.name);
+                        return (
+                          <tr key={pay._id} className="hover:bg-emerald-50/20 transition-colors">
+                            <td className="whitespace-nowrap font-semibold text-gray-900 text-xs">
+                              <div className="flex items-center gap-1.5">
+                                <Calendar className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>{formatDate(pay.paymentDate)}</span>
+                              </div>
+                            </td>
 
-                      const paidAmt = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
-                      const dueAmt = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, p.totalAmount - paidAmt);
-                      const hasDue = dueAmt > 0;
-
-                      return (
-                        <tr key={p._id} className="transition-colors hover:bg-gray-50/80">
-                          {/* Date */}
-                          <td className="whitespace-nowrap font-medium text-gray-900 align-middle text-[11px] sm:text-xs">
-                            <div className="flex items-center gap-1">
-                              <Calendar className="w-3 h-3 text-gray-400 sm:inline hidden" />
-                              <span>{formatDate(p.purchaseDate)}</span>
-                            </div>
-                          </td>
-
-                          {/* Vendor with quick Ledger link */}
-                          <td className="align-middle">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-semibold text-gray-900 text-xs truncate max-w-[130px] sm:max-w-none">
-                                {(vend as Vendor)?.name || '—'}
+                            <td className="font-mono text-xs">
+                              <span className="font-semibold text-gray-800 block">
+                                {pay.paymentNumber || '—'}
                               </span>
-                              {vendorId && (
-                                <button
-                                  onClick={() => openLedgerForVendor(vendorId as string)}
-                                  className="text-[10px] text-primary-600 hover:text-primary-800 p-0.5 rounded hover:bg-primary-50 transition-colors"
-                                  title="View Vendor Accounting Ledger"
-                                >
-                                  <BookOpen className="w-3 h-3" />
-                                </button>
+                              {pay.referenceNumber && (
+                                <span className="text-[10px] text-gray-500">UTR: {pay.referenceNumber}</span>
                               )}
-                            </div>
-                            <div className="sm:hidden font-mono text-[10px] text-gray-400">
-                              {p.vendorInvoiceNumber ? `#${p.vendorInvoiceNumber}` : ''}
-                            </div>
-                          </td>
+                            </td>
 
-                          {/* Invoice Number */}
-                          <td className="hidden sm:table-cell align-middle font-mono text-xs">
-                            {p.vendorInvoiceNumber ? (
-                              <span className="inline-block px-2 py-0.5 bg-gray-100 rounded text-gray-700 font-semibold">
-                                #{p.vendorInvoiceNumber}
+                            <td>
+                              <span className="font-bold text-gray-900 text-xs block">
+                                {pay.vendor?.name || 'Unknown Vendor'}
                               </span>
-                            ) : (
-                              <span className="text-gray-400">—</span>
-                            )}
-                          </td>
+                              {pay.businessAccount?.name && (
+                                <span className="text-[10px] text-gray-400">
+                                  {pay.businessAccount.name}
+                                </span>
+                              )}
+                            </td>
 
-                          {/* Total Quantity */}
-                          <td className="text-center sm:text-left align-middle">
-                            <span className="inline-flex items-center px-1.5 sm:px-2.5 py-0.5 sm:py-1 rounded-full text-[10px] sm:text-xs font-bold bg-primary-50 text-primary-700 border border-primary-200">
-                              {rowQty}u
-                            </span>
-                          </td>
-
-                          {/* Price Per Unit */}
-                          <td className="hidden md:table-cell text-right align-middle font-medium text-gray-700 text-sm">
-                            {formatCurrency(rowUnitPrice)}
-                          </td>
-
-                          {/* Bill Total (Debit) */}
-                          <td className="text-right align-middle font-bold text-gray-900 text-xs sm:text-sm">
-                            {formatCurrency(p.totalAmount)}
-                          </td>
-
-                          {/* Paid (Credit) */}
-                          <td className="text-right align-middle font-semibold text-emerald-700 text-xs sm:text-sm">
-                            {formatCurrency(paidAmt)}
-                          </td>
-
-                          {/* Due / Balance Amount */}
-                          <td className="text-right align-middle font-bold text-xs sm:text-sm">
-                            {hasDue ? (
-                              <span className="text-rose-600 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                                {formatCurrency(dueAmt)}
+                            <td className="text-xs">
+                              {isPartner ? (
+                                <span className="font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-200 inline-flex items-center gap-1 text-[11px]">
+                                  👤 {pay.paidByPartner?.name}
+                                </span>
+                              ) : (
+                                <span className="font-semibold text-blue-800 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 inline-flex items-center gap-1 text-[11px]">
+                                  🏢 Business Account
+                                </span>
+                              )}
+                              <span className="text-[10px] text-gray-400 block font-mono mt-0.5">
+                                {pay.paymentMode ? pay.paymentMode.replace(/_/g, ' ').toUpperCase() : 'UPI'}
                               </span>
-                            ) : (
-                              <span className="text-emerald-600 text-xs font-medium flex items-center justify-end gap-1">
-                                <Check className="w-3.5 h-3.5" /> ₹0.00
-                              </span>
-                            )}
-                          </td>
+                            </td>
 
-                          {/* Payment Status */}
-                          <td className="text-center align-middle">
-                            <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] sm:text-xs font-semibold capitalize border ${paymentColors[p.paymentStatus] || 'bg-gray-100 text-gray-800'}`}>
-                              {p.paymentStatus}
-                            </span>
-                          </td>
+                            <td className="text-xs max-w-xs">
+                              <div className="flex flex-wrap gap-1">
+                                {(pay.allocations || []).map((alloc, i) => (
+                                  <span
+                                    key={`${alloc.targetId}-${i}`}
+                                    className="px-1.5 py-0.5 rounded bg-gray-100 border border-gray-200 text-[10px] font-mono text-gray-700"
+                                  >
+                                    #{alloc.invoiceNumber || alloc.targetId.slice(-4)} ({formatCurrency(alloc.amount)})
+                                  </span>
+                                ))}
+                                {pay.unallocatedAmount > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-700">
+                                    Advance Credit: {formatCurrency(pay.unallocatedAmount)}
+                                  </span>
+                                )}
+                              </div>
+                              {pay.notes && (
+                                <span className="block text-[11px] text-gray-500 mt-0.5 truncate" title={pay.notes}>
+                                  {pay.notes}
+                                </span>
+                              )}
+                            </td>
 
-                          {/* Actions */}
-                          <td className="text-right pr-3 align-middle">
-                            <div className="flex items-center justify-end gap-1">
-                              {/* Record Payment Button */}
-                              {hasDue ? (
+                            <td className="text-right font-extrabold text-emerald-700 text-sm whitespace-nowrap">
+                              {formatCurrency(pay.amount)}
+                            </td>
+
+                            <td className="text-right pr-3">
+                              {pay.canDelete ? (
                                 <button
-                                  onClick={() => openRecordPayment(p)}
-                                  className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-300 text-xs font-semibold inline-flex items-center gap-1 transition-colors shadow-xs"
-                                  title="Record Payment against this invoice"
+                                  type="button"
+                                  onClick={() => setDeleteUnifiedPaymentTarget(pay)}
+                                  className="p-1.5 rounded-lg hover:bg-rose-50 text-gray-400 hover:text-rose-600 transition-colors cursor-pointer"
+                                  title="Delete / reverse this payment"
                                 >
-                                  <CreditCard className="w-3.5 h-3.5" /> Pay
+                                  <Trash2 className="w-4 h-4" />
                                 </button>
                               ) : (
-                                <button
-                                  onClick={() => setViewingPurchase(p)}
-                                  className="px-2 py-1 rounded-lg bg-gray-50 text-gray-400 hover:text-emerald-700 text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
-                                  title="Paid in full · View receipt"
-                                >
-                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Paid
-                                </button>
+                                <span className="text-[10px] text-gray-400 font-medium">Direct</span>
                               )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
 
-                              <button
-                                onClick={() => setViewingPurchase(p)}
-                                className="p-1.5 rounded-lg hover:bg-primary-50 text-gray-400 hover:text-primary-600 transition-colors"
-                                title="View Invoice & Payment Ledger"
-                              >
-                                <Eye className="w-4 h-4" />
-                              </button>
-                              <button
-                                onClick={() => openEdit(p)}
-                                className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition-colors"
-                                title="Edit Purchase"
-                              >
-                                <Edit2 className="w-4 h-4" />
-                              </button>
-                              <button
-                                onClick={() => setDeleteId(p._id)}
-                                className="p-1.5 rounded-lg hover:bg-red-50 text-gray-400 hover:text-red-600 transition-colors"
-                                title="Delete Purchase"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              <Pagination
-                page={page}
-                total={purchases.length}
-                pageSize={pageSize}
-                pageSizeOptions={[10, 25, 50, 100]}
-                itemName="purchases"
-                onPageChange={setPage}
-                onPageSizeChange={setPageSize}
-              />
-            </>
+                {vendorPaymentsRes.pagination.pages > 1 && (
+                  <Pagination
+                    page={payPage}
+                    total={vendorPaymentsRes.pagination.total}
+                    pageSize={20}
+                    itemName="payments"
+                    onPageChange={setPayPage}
+                  />
+                )}
+              </>
             )}
           </div>
         </div>
       )}
 
-      {/* VIEW TAB 2: DEDICATED VENDOR LEDGER (KHAATA) */}
+      {/* VIEW TAB 3: UNIFIED PAYABLE LEDGER (ALL VENDORS OR SINGLE VENDOR KHAATA) */}
       {activeTab === 'ledger' && (
         <div className="space-y-4">
-          {/* Vendor Selector & Date Filter */}
-          <div className="card p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <label className="text-xs font-bold text-gray-700 uppercase tracking-wider shrink-0 flex items-center gap-1.5">
-                <BookOpen className="w-4 h-4 text-primary-600" /> Select Vendor Ledger:
-              </label>
-              <select
-                value={activeLedgerVendorId}
-                onChange={e => setLedgerVendorId(e.target.value)}
-                className="select font-semibold text-gray-900 max-w-xs"
-              >
-                {vendors.map(v => {
-                  const summary = vendorSummaries.find(vs => vs.vendorId === v._id);
-                  const due = summary?.totalDue || 0;
-                  return (
-                    <option key={v._id} value={v._id}>
-                      {v.name} {due > 0 ? `(Due: ${formatCurrency(due)})` : '(All Settled)'}
-                    </option>
-                  );
-                })}
-              </select>
+          {/* Vendor Selector & Filter Toolbar */}
+          <div className="card p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="text-xs font-bold text-gray-700 uppercase tracking-wider shrink-0 flex items-center gap-1.5">
+                  <BookOpen className="w-4 h-4 text-primary-600" /> Khaata Scope:
+                </label>
+                <select
+                  value={ledgerVendorId}
+                  onChange={e => setLedgerVendorId(e.target.value)}
+                  className="select font-semibold text-gray-900 max-w-xs"
+                >
+                  <option value="all">
+                    🌐 All Vendors Combined (Net Due: {formatCurrency(totalDue)})
+                  </option>
+                  {vendors.map(v => {
+                    const summary = vendorSummaries.find(vs => vs.vendorId === v._id);
+                    const due = summary?.totalDue || 0;
+                    const net = summary?.netBalance ?? due;
+                    return (
+                      <option key={v._id} value={v._id}>
+                        {v.name}{' '}
+                        {due > 0
+                          ? `(Due: ${formatCurrency(due)})`
+                          : net < 0
+                          ? `(Adv: ${formatCurrency(Math.abs(net))})`
+                          : '(All Settled)'}
+                      </option>
+                    );
+                  })}
+                </select>
+
+                {/* Entry Type Chips */}
+                <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-lg border border-gray-200">
+                  {(
+                    [
+                      { id: 'all', label: 'All Entries' },
+                      { id: 'debit', label: 'Debits (Bills)' },
+                      { id: 'credit', label: 'Credits (Paid)' },
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => setLedgerEntryType(chip.id)}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded-md transition cursor-pointer ${
+                        ledgerEntryType === chip.id
+                          ? 'bg-white text-gray-900 shadow-2xs'
+                          : 'text-gray-500 hover:text-gray-800'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-44 sm:w-52">
+                  <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                  <input
+                    type="text"
+                    placeholder="Filter ledger..."
+                    value={ledgerSearch}
+                    onChange={(e) => setLedgerSearch(e.target.value)}
+                    className="input pl-8 text-xs py-1.5"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleExportLedgerCsv}
+                  className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-gray-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export CSV
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openPayVendor(ledgerVendorId !== 'all' ? { vendorId: ledgerVendorId } : undefined)}
+                  className="btn-primary bg-emerald-600 hover:bg-emerald-700 inline-flex items-center gap-1.5 text-xs px-3.5 py-1.5 shadow-sm cursor-pointer"
+                >
+                  <CreditCard className="w-3.5 h-3.5" /> Record Payment (Cr)
+                </button>
+              </div>
             </div>
 
-            <div className="shrink-0 flex items-center gap-2">
+            <div className="flex justify-end">
               <DateRangePicker value={dateRange} onChange={setDateRange} />
-              {ledgerData && ledgerData.closingBalance > 0 && (
-                <button
-                  onClick={() => openPayVendor({
-                    vendorId: ledgerData.vendor._id,
-                    vendorName: ledgerData.vendor.name,
-                    totalDue: ledgerData.closingBalance
-                  })}
-                  className="btn-primary bg-emerald-600 hover:bg-emerald-700 inline-flex items-center gap-1.5 text-xs px-3.5 py-2 shadow-sm"
-                >
-                  <CreditCard className="w-4 h-4" /> Record Payment (Credit)
-                </button>
-              )}
             </div>
           </div>
 
-          {/* Vendor Financial Standing Card */}
+          {/* Ledger Financial Standing Card */}
           {ledgerData && (
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-              {/* Vendor Profile Info */}
               <div className="card p-4 bg-gray-50 border border-gray-200">
-                <span className="text-xs text-gray-500 font-semibold uppercase block">Vendor Account</span>
+                <span className="text-xs text-gray-500 font-semibold uppercase block">Payable Account</span>
                 <h3 className="text-base font-bold text-gray-900 mt-1">{ledgerData.vendor.name}</h3>
-                <p className="text-xs text-gray-500 font-mono mt-0.5">{ledgerData.vendor.phone || 'No phone'}</p>
-                {ledgerData.vendor.company && (
-                  <p className="text-xs text-gray-600 mt-1">Company: {ledgerData.vendor.company}</p>
+                <p className="text-xs text-gray-500 font-mono mt-0.5">
+                  {ledgerData.vendor.phone || (ledgerVendorId === 'all' ? `${vendorSummaries.length} active vendor accounts` : 'No phone')}
+                </p>
+                {(ledgerData.openingBalance || 0) !== 0 && (
+                  <p className="text-[11px] font-semibold text-indigo-700 mt-1">
+                    Opening Bal: {formatCurrency(Math.abs(ledgerData.openingBalance || 0))}{' '}
+                    {(ledgerData.openingBalance || 0) > 0 ? 'Dr' : 'Cr'}
+                  </p>
                 )}
               </div>
 
-              {/* Total Debits (Purchases / Bills) */}
               <div className="card p-4 border-l-4 border-l-blue-500">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-gray-500 font-semibold uppercase">Total Debits (Dr)</span>
+                  <span className="text-xs text-gray-500 font-semibold uppercase">Period Debits (Dr)</span>
                   <span className="text-[10px] font-bold px-1.5 py-0.5 bg-blue-100 text-blue-700 rounded">BILLS</span>
                 </div>
                 <p className="text-xl font-bold text-gray-900 mt-1.5">{formatCurrency(ledgerData.totalDebit)}</p>
-                <p className="text-[11px] text-gray-400 mt-0.5">Total stock purchases from vendor</p>
+                <p className="text-[11px] text-gray-400 mt-0.5">Stock purchases + other payables</p>
               </div>
 
-              {/* Total Credits (Payments Made) */}
               <div className="card p-4 border-l-4 border-l-emerald-500">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-gray-500 font-semibold uppercase">Total Credits (Cr)</span>
+                  <span className="text-xs text-gray-500 font-semibold uppercase">Period Credits (Cr)</span>
                   <span className="text-[10px] font-bold px-1.5 py-0.5 bg-emerald-100 text-emerald-700 rounded">PAYMENTS</span>
                 </div>
                 <p className="text-xl font-bold text-emerald-700 mt-1.5">{formatCurrency(ledgerData.totalCredit)}</p>
-                <p className="text-[11px] text-emerald-600 font-medium mt-0.5">Amount paid to supplier</p>
+                <p className="text-[11px] text-emerald-600 font-medium mt-0.5">Total paid to vendors</p>
               </div>
 
-              {/* Closing Due Balance */}
               <div className={`card p-4 border-l-4 ${ledgerData.closingBalance > 0 ? 'border-l-rose-500 bg-rose-50/20' : 'border-l-emerald-500'}`}>
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase text-rose-600">Net Balance Due</span>
-                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${ledgerData.closingBalance > 0 ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                    {ledgerData.closingBalance > 0 ? 'DR (PAYABLE)' : 'SETTLED'}
+                  <span className="text-xs font-semibold uppercase text-rose-600">Net Closing Balance</span>
+                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${ledgerData.closingBalance > 0 ? 'bg-rose-100 text-rose-700' : ledgerData.closingBalance < 0 ? 'bg-indigo-100 text-indigo-700' : 'bg-emerald-100 text-emerald-700'}`}>
+                    {ledgerData.closingBalance > 0 ? 'DR (PAYABLE)' : ledgerData.closingBalance < 0 ? 'CR (ADVANCE)' : 'SETTLED'}
                   </span>
                 </div>
-                <p className={`text-xl font-bold mt-1.5 ${ledgerData.closingBalance > 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
-                  {formatCurrency(ledgerData.closingBalance)}
+                <p className={`text-xl font-bold mt-1.5 ${ledgerData.closingBalance > 0 ? 'text-rose-600' : ledgerData.closingBalance < 0 ? 'text-indigo-700' : 'text-emerald-700'}`}>
+                  {formatCurrency(Math.abs(ledgerData.closingBalance))}
                 </p>
                 <p className="text-[11px] text-gray-500 mt-0.5">
-                  {ledgerData.closingBalance > 0 ? 'Outstanding balance owed' : 'All accounts settled'}
+                  {ledgerData.closingBalance > 0
+                    ? 'Outstanding balance owed'
+                    : ledgerData.closingBalance < 0
+                    ? 'Vendor advance credit balance'
+                    : 'All accounts settled'}
                 </p>
               </div>
             </div>
           )}
 
-          {/* Ledger Statement Table */}
+          {/* Master Ledger Statement Table */}
           <div className="card overflow-hidden">
             {isLedgerLoading ? (
               <LoadingSpinner />
             ) : !ledgerData || ledgerData.entries.length === 0 ? (
               <EmptyState
-                title="No transactions in this period"
-                description="No stock purchase bills or payments found for this vendor in the selected date range."
+                title="No ledger entries in this period"
+                description="No payable bills or vendor payments found in the selected filters."
                 icon={<BookOpen className="w-12 h-12 text-gray-400" />}
               />
             ) : (
@@ -1109,16 +1751,44 @@ const StockPurchasesPage: React.FC = () => {
                   <thead>
                     <tr>
                       <th>Date</th>
+                      {ledgerVendorId === 'all' && <th>Vendor</th>}
                       <th>Type</th>
-                      <th>Invoice / Ref #</th>
-                      <th>Particulars / Description</th>
-                      <th>Paid By (Person / Source)</th>
+                      <th>Bill / Voucher #</th>
+                      <th>Particulars &amp; Allocations</th>
+                      <th>Paid By (Source)</th>
                       <th className="text-right">Debit (Dr - Bill)</th>
                       <th className="text-right">Credit (Cr - Paid)</th>
-                      <th className="text-right pr-4">Balance Due</th>
+                      <th className="text-right pr-4">Running Balance</th>
                     </tr>
                   </thead>
                   <tbody>
+                    {/* Opening Balance Row if prior activity exists */}
+                    {((ledgerData.openingDebit || 0) > 0 || (ledgerData.openingCredit || 0) > 0) && (
+                      <tr className="bg-indigo-50/40 font-semibold text-xs border-b border-indigo-100">
+                        <td className="text-indigo-800 whitespace-nowrap">{formatDate(dateRange.startDate)}</td>
+                        {ledgerVendorId === 'all' && <td className="text-indigo-800">—</td>}
+                        <td>
+                          <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                            OPENING BAL
+                          </span>
+                        </td>
+                        <td>—</td>
+                        <td className="text-indigo-900">Opening Balance Brought Forward (Prior Transactions)</td>
+                        <td>—</td>
+                        <td className="text-right text-gray-700">{formatCurrency(ledgerData.openingDebit || 0)}</td>
+                        <td className="text-right text-emerald-700">{formatCurrency(ledgerData.openingCredit || 0)}</td>
+                        <td className="text-right pr-4 font-bold">
+                          {(ledgerData.openingBalance || 0) > 0 ? (
+                            <span className="text-rose-600">{formatCurrency(ledgerData.openingBalance || 0)} Dr</span>
+                          ) : (ledgerData.openingBalance || 0) < 0 ? (
+                            <span className="text-indigo-700">{formatCurrency(Math.abs(ledgerData.openingBalance || 0))} Cr</span>
+                          ) : (
+                            <span className="text-emerald-600">₹0.00</span>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+
                     {ledgerData.entries.map((entry, idx) => {
                       const isDebit = entry.type === 'debit';
                       const isPartnerPaid = entry.paidBy === 'partner' || Boolean(entry.paidByPartner);
@@ -1128,16 +1798,24 @@ const StockPurchasesPage: React.FC = () => {
 
                       return (
                         <tr key={entry.id || idx} className={`transition-colors ${isDebit ? 'hover:bg-blue-50/20' : 'hover:bg-emerald-50/20'}`}>
-                          {/* Date */}
                           <td className="whitespace-nowrap font-medium text-gray-800 text-xs">
                             {formatDate(entry.date)}
                           </td>
 
-                          {/* Entry Type Badge */}
+                          {ledgerVendorId === 'all' && (
+                            <td className="font-bold text-gray-900 text-xs whitespace-nowrap">
+                              {entry.vendorName || 'Vendor'}
+                            </td>
+                          )}
+
                           <td>
                             {isDebit ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                                <ArrowUpRight className="w-3 h-3 text-blue-600" /> DEBIT (Bill)
+                              <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                entry.entryType === 'payable'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-blue-50 text-blue-700 border-blue-200'
+                              }`}>
+                                <ArrowUpRight className="w-3 h-3" /> {entry.entryType === 'payable' ? 'DEBIT (Payable)' : 'DEBIT (Bill)'}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -1146,9 +1824,10 @@ const StockPurchasesPage: React.FC = () => {
                             )}
                           </td>
 
-                          {/* Invoice / Reference */}
-                          <td className="font-mono text-xs">
-                            {entry.invoiceNumber ? (
+                          <td className="font-mono text-xs whitespace-nowrap">
+                            {entry.paymentNumber ? (
+                              <span className="font-semibold text-emerald-700">{entry.paymentNumber}</span>
+                            ) : entry.invoiceNumber ? (
                               <span className="font-semibold text-gray-800">#{entry.invoiceNumber}</span>
                             ) : entry.referenceNumber ? (
                               <span className="text-gray-600">{entry.referenceNumber}</span>
@@ -1157,13 +1836,24 @@ const StockPurchasesPage: React.FC = () => {
                             )}
                           </td>
 
-                          {/* Description */}
-                          <td className="text-xs text-gray-800 max-w-xs">
-                            <span className="font-medium">{entry.description}</span>
+                          <td className="text-xs text-gray-800 max-w-sm">
+                            <span className="font-medium block">{entry.description}</span>
+                            {entry.allocations && entry.allocations.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1">
+                                {entry.allocations.map((a, aIdx) => (
+                                  <span
+                                    key={`${a.targetId}-${aIdx}`}
+                                    className="px-1.5 py-0.2 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-mono text-emerald-800"
+                                  >
+                                    #{a.invoiceNumber || a.targetId.slice(-4)}: {formatCurrency(a.amount)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                             {entry.notes && <span className="block text-[11px] text-gray-500 mt-0.5">{entry.notes}</span>}
+                            {entry.referenceNumber && <span className="block text-[10px] font-mono text-gray-400">UTR/Ref: {entry.referenceNumber}</span>}
                           </td>
 
-                          {/* Paid By (Person / Source) */}
                           <td className="text-xs">
                             {!isDebit ? (
                               isPartnerPaid && partnerName ? (
@@ -1190,21 +1880,22 @@ const StockPurchasesPage: React.FC = () => {
                             )}
                           </td>
 
-                          {/* Debit Amount */}
                           <td className="text-right font-bold text-gray-900 text-xs sm:text-sm">
                             {isDebit ? formatCurrency(entry.debit) : '—'}
                           </td>
 
-                          {/* Credit Amount */}
                           <td className="text-right font-bold text-emerald-700 text-xs sm:text-sm">
                             {!isDebit ? formatCurrency(entry.credit) : '—'}
                           </td>
 
-                          {/* Running Balance */}
-                          <td className="text-right font-bold text-xs sm:text-sm pr-4">
+                          <td className="text-right font-bold text-xs sm:text-sm pr-4 whitespace-nowrap">
                             {entry.runningBalance > 0 ? (
                               <span className="text-rose-600">
                                 {formatCurrency(entry.runningBalance)} <span className="text-[10px] font-semibold">Dr</span>
+                              </span>
+                            ) : entry.runningBalance < 0 ? (
+                              <span className="text-indigo-700">
+                                {formatCurrency(Math.abs(entry.runningBalance))} <span className="text-[10px] font-semibold">Cr</span>
                               </span>
                             ) : (
                               <span className="text-emerald-600">₹0.00</span>
@@ -1214,11 +1905,10 @@ const StockPurchasesPage: React.FC = () => {
                       );
                     })}
                   </tbody>
-                  {/* Ledger Footer Total */}
                   <tfoot className="bg-gray-50 font-bold text-xs border-t-2 border-gray-300">
                     <tr>
-                      <td colSpan={5} className="py-3 px-4 text-right uppercase text-gray-600">
-                        Total Statement Summary:
+                      <td colSpan={ledgerVendorId === 'all' ? 6 : 5} className="py-3 px-4 text-right uppercase text-gray-600">
+                        Period Statement Summary:
                       </td>
                       <td className="py-3 px-3 text-right text-gray-900 text-sm">
                         {formatCurrency(ledgerData.totalDebit)}
@@ -1226,8 +1916,14 @@ const StockPurchasesPage: React.FC = () => {
                       <td className="py-3 px-3 text-right text-emerald-700 text-sm">
                         {formatCurrency(ledgerData.totalCredit)}
                       </td>
-                      <td className="py-3 px-4 text-right text-rose-600 text-sm">
-                        {formatCurrency(ledgerData.closingBalance)} Dr
+                      <td className="py-3 px-4 text-right text-sm">
+                        {ledgerData.closingBalance > 0 ? (
+                          <span className="text-rose-600">{formatCurrency(ledgerData.closingBalance)} Dr</span>
+                        ) : ledgerData.closingBalance < 0 ? (
+                          <span className="text-indigo-700">{formatCurrency(Math.abs(ledgerData.closingBalance))} Cr</span>
+                        ) : (
+                          <span className="text-emerald-600">₹0.00 Settled</span>
+                        )}
                       </td>
                     </tr>
                   </tfoot>
@@ -1238,239 +1934,61 @@ const StockPurchasesPage: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL: Pay Vendor All Due (Lump-Sum Payment across bills) */}
-      {payingVendor && (
-        <Modal
-          isOpen={!!payingVendor}
-          onClose={() => setPayingVendor(null)}
-          title={`Pay Vendor Due: ${payingVendor.vendorName}`}
-          size="md"
-          footer={
-            <div className="flex gap-2 justify-end">
-              <button onClick={() => setPayingVendor(null)} className="btn-secondary">
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmVendorPayment}
-                disabled={payVendorDueMut.isPending}
-                className="btn-primary min-w-[150px] flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700"
-              >
-                {payVendorDueMut.isPending && <Loader2 className="w-4 h-4 animate-spin" />}
-                {payVendorDueMut.isPending ? 'Recording...' : 'Confirm Vendor Payment'}
-              </button>
-            </div>
-          }
-        >
-          {(() => {
-            const maxDueRupees = paiseToRupees(payingVendor.totalDue);
-            return (
-              <div className="space-y-4">
-                {/* Summary Banner */}
-                <div className="p-4 bg-gray-50 rounded-xl border border-gray-200 space-y-2">
-                  <div className="flex justify-between items-center text-xs text-gray-500">
-                    <span>Supplier: <strong className="text-gray-800 font-semibold">{payingVendor.vendorName}</strong></span>
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-rose-100 text-rose-700 font-bold uppercase">OUTSTANDING BALANCE</span>
-                  </div>
-                  <div className="flex justify-between items-baseline pt-2 border-t border-gray-200">
-                    <span className="text-xs text-gray-600 font-medium">Total Balance Owed to Vendor:</span>
-                    <span className="text-xl font-bold text-rose-600">{formatCurrency(payingVendor.totalDue)}</span>
-                  </div>
-                </div>
+      {/* MODAL: Unified Record Vendor Payment (Supports Date, Amount ₹10k+, FIFO/Specific/Advance, Business/Partner) */}
+      <RecordVendorPaymentModal
+        isOpen={isVendorPaymentModalOpen}
+        onClose={() => {
+          setIsVendorPaymentModalOpen(false);
+          setVendorPayModalTarget(undefined);
+        }}
+        initialVendorId={vendorPayModalTarget}
+        vendorSummaries={accountingSummary?.vendors}
+      />
 
-                {/* Quick Shortcuts */}
-                <div className="flex items-center justify-between bg-primary-50/60 p-2.5 rounded-lg border border-primary-200">
-                  <span className="text-xs text-primary-800 font-medium">Quick Shortcut:</span>
-                  <button
-                    type="button"
-                    onClick={() => setVendorPayAmount(maxDueRupees)}
-                    className="text-xs px-3 py-1 rounded-md bg-primary-600 hover:bg-primary-700 text-white font-semibold flex items-center gap-1 transition-colors"
-                  >
-                    ⚡ Pay Full Outstanding ({formatCurrency(payingVendor.totalDue)})
-                  </button>
-                </div>
+      {/* MODAL: Add / Edit General Payable Entry */}
+      <AddPayableModal
+        isOpen={isPayableModalOpen}
+        onClose={() => {
+          setIsPayableModalOpen(false);
+          setEditingPayable(null);
+        }}
+        editingPayable={editingPayable}
+        initialVendorId={selectedVendorFilter !== 'all' ? selectedVendorFilter : undefined}
+      />
 
-                {/* Payment Form Fields */}
-                <div className="space-y-3.5">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="label font-bold text-gray-800">Payment Amount (Credit) ₹ *</label>
-                      <input
-                        type="number"
-                        min="1"
-                        max={maxDueRupees}
-                        step="0.01"
-                        value={vendorPayAmount || ''}
-                        onChange={e => setVendorPayAmount(Number(e.target.value))}
-                        className="input font-bold text-base bg-white"
-                        placeholder="e.g. 5000"
-                      />
-                      <p className="text-[11px] text-gray-500 mt-1">
-                        Max: {formatCurrency(payingVendor.totalDue)} (applies FIFO to oldest bills)
-                      </p>
-                    </div>
-
-                    <div>
-                      <label className="label">Payment Date *</label>
-                      <input
-                        type="date"
-                        value={vendorPayDate}
-                        onChange={e => setVendorPayDate(e.target.value)}
-                        className="input"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Payer Source Selector: Business Account vs Partner / Person */}
-                  <div>
-                    <label className="label font-bold text-gray-800 text-xs">Payment Paid By (Source) *</label>
-                    <div className="grid grid-cols-2 gap-3 mt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVendorPaidBy('business');
-                          setVendorPaidByPartner('');
-                        }}
-                        className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 ${
-                          vendorPaidBy === 'business'
-                            ? 'bg-blue-50/80 border-blue-500 text-blue-900 shadow-xs ring-1 ring-blue-500'
-                            : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                        }`}
-                      >
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                          vendorPaidBy === 'business' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-500'
-                        }`}>
-                          <Building2 className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <p className="font-bold text-xs">Business Account</p>
-                          <p className="text-[10px] text-gray-500">Company Bank / Cash</p>
-                        </div>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVendorPaidBy('partner');
-                          if (!vendorPaidByPartner && partners.length > 0) {
-                            setVendorPaidByPartner(partners[0]._id);
-                          }
-                        }}
-                        className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 ${
-                          vendorPaidBy === 'partner'
-                            ? 'bg-amber-50/80 border-amber-500 text-amber-900 shadow-xs ring-1 ring-amber-500'
-                            : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                        }`}
-                      >
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                          vendorPaidBy === 'partner' ? 'bg-amber-600 text-white' : 'bg-gray-100 text-gray-500'
-                        }`}>
-                          <User className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <p className="font-bold text-xs">Partner / Person</p>
-                          <p className="text-[10px] text-gray-500">Paid from personal funds</p>
-                        </div>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* If Partner selected: Dropdown to pick partner */}
-                  {vendorPaidBy === 'partner' ? (
-                    <div className="p-3.5 bg-amber-50/80 rounded-xl border border-amber-200 space-y-2">
-                      <label className="label font-bold text-amber-900 text-xs">Which Partner / Person Paid? *</label>
-                      <select
-                        value={vendorPaidByPartner}
-                        onChange={e => setVendorPaidByPartner(e.target.value)}
-                        className="select bg-white border-amber-300 font-semibold text-gray-800"
-                      >
-                        <option value="">Select Partner / Person Name</option>
-                        {partners.map(p => (
-                          <option key={p._id} value={p._id}>
-                            👤 {p.name}
-                          </option>
-                        ))}
-                      </select>
-                      <p className="text-[11px] text-amber-800 flex items-center gap-1.5 mt-1 font-medium">
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-amber-700" />
-                        Recorded in <strong>Partner Settlements</strong> so this partner gets credited/reimbursed.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="p-2.5 bg-blue-50/50 rounded-lg border border-blue-200/70 text-xs text-blue-800 flex items-center gap-2">
-                      <Building2 className="w-4 h-4 text-blue-600 shrink-0" />
-                      <span>Paid directly from business / company funds (Bank Account / Current Account / Cash).</span>
-                    </div>
-                  )}
-
-                  {/* Payment Method / Mode */}
-                  <div>
-                    <label className="label font-semibold text-xs">Payment Method / Mode *</label>
-                    <select
-                      value={vendorPayMode}
-                      onChange={e => setVendorPayMode(e.target.value as PaymentMode)}
-                      className="select font-medium text-xs sm:text-sm"
-                    >
-                      <option value="upi">UPI (GPay / PhonePe / Paytm / BHIM)</option>
-                      <option value="bank_transfer">Bank Transfer (NEFT / IMPS / RTGS / Net Banking)</option>
-                      <option value="cash">Cash</option>
-                      <option value="cheque">Cheque</option>
-                      <option value="other">Other</option>
-                    </select>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="label text-xs">Reference / UTR / Cheque Number</label>
-                      <input
-                        type="text"
-                        value={vendorPayRef}
-                        onChange={e => setVendorPayRef(e.target.value)}
-                        placeholder="e.g. UPI-1234567890"
-                        className="input font-mono text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label className="label text-xs">Payment Notes</label>
-                      <input
-                        type="text"
-                        value={vendorPayNotes}
-                        onChange={e => setVendorPayNotes(e.target.value)}
-                        placeholder="e.g. Paid via GPay bank transfer"
-                        className="input text-sm"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
-        </Modal>
-      )}
-
-      {/* MODAL: Vendor Ledger Popup (Triggered from Invoice row or chip) */}
+      {/* MODAL: Vendor Ledger Popup (Triggered from Bill row or chip) */}
       {isLedgerModalOpen && (
         <Modal
           isOpen={isLedgerModalOpen}
           onClose={() => setIsLedgerModalOpen(false)}
-          title={`Vendor Ledger Statement — ${ledgerData?.vendor.name || 'Vendor'}`}
+          title={`Vendor Ledger Statement — ${popupLedgerData?.vendor.name || 'Vendor'}`}
           size="xl"
           footer={
-            <div className="flex items-center justify-between w-full">
-              <div>
-                {ledgerData && ledgerData.closingBalance > 0 && (
+            <div className="flex items-center justify-between w-full flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                {popupLedgerData && (
                   <button
                     onClick={() => {
+                      const vId = popupLedgerData.vendor._id;
                       setIsLedgerModalOpen(false);
-                      openPayVendor({
-                        vendorId: ledgerData.vendor._id,
-                        vendorName: ledgerData.vendor.name,
-                        totalDue: ledgerData.closingBalance
-                      });
+                      openPayVendor({ vendorId: vId });
                     }}
-                    className="btn-primary bg-emerald-600 hover:bg-emerald-700 inline-flex items-center gap-1.5 text-xs px-3.5 py-1.5"
+                    className="btn-primary bg-emerald-600 hover:bg-emerald-700 inline-flex items-center gap-1.5 text-xs px-3.5 py-1.5 cursor-pointer"
                   >
-                    <CreditCard className="w-4 h-4" /> Pay Outstanding (Credit)
+                    <CreditCard className="w-4 h-4" /> Record Payment (Credit)
+                  </button>
+                )}
+                {popupLedgerData && (
+                  <button
+                    onClick={() => {
+                      const vId = popupLedgerData.vendor._id;
+                      setIsLedgerModalOpen(false);
+                      setLedgerVendorId(vId);
+                      switchTab('ledger');
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-primary-300 text-primary-700 hover:bg-primary-50 text-xs font-semibold cursor-pointer"
+                  >
+                    Open Full Khaata Tab
                   </button>
                 )}
               </div>
@@ -1480,9 +1998,9 @@ const StockPurchasesPage: React.FC = () => {
             </div>
           }
         >
-          {isLedgerLoading ? (
+          {isPopupLedgerLoading ? (
             <LoadingSpinner />
-          ) : !ledgerData ? (
+          ) : !popupLedgerData ? (
             <EmptyState title="Vendor not found" description="Unable to load vendor ledger data." />
           ) : (
             <div className="space-y-4">
@@ -1490,16 +2008,16 @@ const StockPurchasesPage: React.FC = () => {
               <div className="grid grid-cols-3 gap-3 p-3.5 bg-gray-50 rounded-xl border border-gray-200 text-center text-xs">
                 <div>
                   <span className="text-gray-500 font-medium block">Total Debits (Bills)</span>
-                  <span className="text-base font-bold text-gray-900 mt-0.5 block">{formatCurrency(ledgerData.totalDebit)}</span>
+                  <span className="text-base font-bold text-gray-900 mt-0.5 block">{formatCurrency(popupLedgerData.totalDebit)}</span>
                 </div>
                 <div>
                   <span className="text-gray-500 font-medium block">Total Credits (Paid)</span>
-                  <span className="text-base font-bold text-emerald-700 mt-0.5 block">{formatCurrency(ledgerData.totalCredit)}</span>
+                  <span className="text-base font-bold text-emerald-700 mt-0.5 block">{formatCurrency(popupLedgerData.totalCredit)}</span>
                 </div>
                 <div>
-                  <span className="text-rose-500 font-medium block">Net Closing Due</span>
-                  <span className={`text-base font-bold mt-0.5 block ${ledgerData.closingBalance > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                    {formatCurrency(ledgerData.closingBalance)} {ledgerData.closingBalance > 0 && 'Dr'}
+                  <span className="text-rose-500 font-medium block">Net Closing Balance</span>
+                  <span className={`text-base font-bold mt-0.5 block ${popupLedgerData.closingBalance > 0 ? 'text-rose-600' : popupLedgerData.closingBalance < 0 ? 'text-indigo-700' : 'text-emerald-600'}`}>
+                    {formatCurrency(Math.abs(popupLedgerData.closingBalance))} {popupLedgerData.closingBalance > 0 ? 'Dr' : popupLedgerData.closingBalance < 0 ? 'Cr (Adv)' : ''}
                   </span>
                 </div>
               </div>
@@ -1519,7 +2037,7 @@ const StockPurchasesPage: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 bg-white">
-                    {ledgerData.entries.map((entry, idx) => {
+                    {popupLedgerData.entries.map((entry, idx) => {
                       const isDebit = entry.type === 'debit';
                       const isPartnerPaid = entry.paidBy === 'partner' || Boolean(entry.paidByPartner);
                       const partnerName = entry.paidByPartner && typeof entry.paidByPartner === 'object'
@@ -1570,6 +2088,8 @@ const StockPurchasesPage: React.FC = () => {
                           <td className="py-2 px-3 text-right font-bold">
                             {entry.runningBalance > 0 ? (
                               <span className="text-rose-600">{formatCurrency(entry.runningBalance)} Dr</span>
+                            ) : entry.runningBalance < 0 ? (
+                              <span className="text-indigo-700">{formatCurrency(Math.abs(entry.runningBalance))} Cr</span>
                             ) : (
                               <span className="text-emerald-600">₹0.00</span>
                             )}
@@ -1585,21 +2105,21 @@ const StockPurchasesPage: React.FC = () => {
         </Modal>
       )}
 
-      {/* Record Payment for Single Invoice Modal */}
-      {payingPurchase && (
+      {/* Record Payment for Single Bill / Invoice Modal */}
+      {payingBill && (
         <Modal
-          isOpen={!!payingPurchase}
-          onClose={() => setPayingPurchase(null)}
-          title={`Record Payment — Invoice #${payingPurchase.vendorInvoiceNumber || payingPurchase._id.slice(-6)}`}
+          isOpen={!!payingBill}
+          onClose={() => setPayingBill(null)}
+          title={`Record Payment — ${payingBill.label}`}
           size="md"
           footer={
             <div className="flex gap-2 justify-end">
-              <button onClick={() => setPayingPurchase(null)} className="btn-secondary">
+              <button onClick={() => setPayingBill(null)} className="btn-secondary">
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={handleConfirmInvoicePayment}
+                onClick={handleConfirmBillPayment}
                 disabled={recordPaymentMut.isPending}
                 className="btn-primary min-w-[140px] flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700"
               >
@@ -1610,48 +2130,42 @@ const StockPurchasesPage: React.FC = () => {
           }
         >
           {(() => {
-            const vend = typeof payingPurchase.vendor === 'object' ? payingPurchase.vendor : vendors.find(v => v._id === payingPurchase.vendor);
-            const paid = payingPurchase.paidAmount !== undefined ? payingPurchase.paidAmount : (payingPurchase.paymentStatus === 'paid' ? payingPurchase.totalAmount : 0);
-            const due = payingPurchase.dueAmount !== undefined ? payingPurchase.dueAmount : Math.max(0, payingPurchase.totalAmount - paid);
-            const dueInRupees = paiseToRupees(due);
+            const dueInRupees = paiseToRupees(payingBill.dueAmount);
 
             return (
               <div className="space-y-4">
-                {/* Invoice Due Summary Card */}
                 <div className="p-4 bg-gray-50 rounded-xl border border-gray-200 space-y-2">
                   <div className="flex justify-between items-center text-xs text-gray-500">
-                    <span>Vendor: <strong className="text-gray-800 font-semibold">{vend?.name || '—'}</strong></span>
-                    <span>Date: <strong className="text-gray-800">{formatDate(payingPurchase.purchaseDate)}</strong></span>
+                    <span>Vendor: <strong className="text-gray-800 font-semibold">{payingBill.vendorName}</strong></span>
+                    <span>Date: <strong className="text-gray-800">{formatDate(payingBill.date)}</strong></span>
                   </div>
                   <div className="grid grid-cols-3 gap-2 pt-2 border-t border-gray-200 text-center">
                     <div>
                       <p className="text-[11px] text-gray-400">Total Bill (Dr)</p>
-                      <p className="text-sm font-bold text-gray-800">{formatCurrency(payingPurchase.totalAmount)}</p>
+                      <p className="text-sm font-bold text-gray-800">{formatCurrency(payingBill.totalAmount)}</p>
                     </div>
                     <div>
                       <p className="text-[11px] text-gray-400">Paid So Far (Cr)</p>
-                      <p className="text-sm font-bold text-emerald-600">{formatCurrency(paid)}</p>
+                      <p className="text-sm font-bold text-emerald-600">{formatCurrency(payingBill.paidAmount)}</p>
                     </div>
                     <div>
                       <p className="text-[11px] text-rose-500 font-semibold">Remaining Due</p>
-                      <p className="text-sm font-bold text-rose-600">{formatCurrency(due)}</p>
+                      <p className="text-sm font-bold text-rose-600">{formatCurrency(payingBill.dueAmount)}</p>
                     </div>
                   </div>
                 </div>
 
-                {/* Quick Pay Full Balance Button */}
                 <div className="flex items-center justify-between bg-primary-50/60 p-2.5 rounded-lg border border-primary-200">
                   <span className="text-xs text-primary-800 font-medium">Quick Shortcut:</span>
                   <button
                     type="button"
                     onClick={() => setPaymentAmount(dueInRupees)}
-                    className="text-xs px-3 py-1 rounded-md bg-primary-600 hover:bg-primary-700 text-white font-semibold flex items-center gap-1 transition-colors"
+                    className="text-xs px-3 py-1 rounded-md bg-primary-600 hover:bg-primary-700 text-white font-semibold flex items-center gap-1 transition-colors cursor-pointer"
                   >
-                    ⚡ Pay Full Due ({formatCurrency(due)})
+                    ⚡ Pay Full Due ({formatCurrency(payingBill.dueAmount)})
                   </button>
                 </div>
 
-                {/* Payment Form Fields */}
                 <div className="space-y-3.5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -1667,7 +2181,7 @@ const StockPurchasesPage: React.FC = () => {
                         placeholder="e.g. 5000"
                       />
                       <p className="text-[11px] text-gray-500 mt-1">
-                        Max payable: {formatCurrency(due)}
+                        Max payable: {formatCurrency(payingBill.dueAmount)}
                       </p>
                     </div>
 
@@ -1692,7 +2206,7 @@ const StockPurchasesPage: React.FC = () => {
                           setPaymentPaidBy('business');
                           setPaidByPartner('');
                         }}
-                        className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 ${
+                        className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 cursor-pointer ${
                           paymentPaidBy === 'business'
                             ? 'bg-blue-50/80 border-blue-500 text-blue-900 shadow-xs ring-1 ring-blue-500'
                             : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
@@ -1717,7 +2231,7 @@ const StockPurchasesPage: React.FC = () => {
                             setPaidByPartner(partners[0]._id);
                           }
                         }}
-                        className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 ${
+                        className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 cursor-pointer ${
                           paymentPaidBy === 'partner'
                             ? 'bg-amber-50/80 border-amber-500 text-amber-900 shadow-xs ring-1 ring-amber-500'
                             : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
@@ -1736,7 +2250,6 @@ const StockPurchasesPage: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* If Partner selected: Dropdown to pick partner */}
                   {paymentPaidBy === 'partner' ? (
                     <div className="p-3.5 bg-amber-50/80 rounded-xl border border-amber-200 space-y-2">
                       <label className="label font-bold text-amber-900 text-xs">Which Partner / Person Paid? *</label>
@@ -1764,7 +2277,6 @@ const StockPurchasesPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Payment Method / Mode */}
                   <div>
                     <label className="label font-semibold text-xs">Payment Method / Mode *</label>
                     <select
@@ -1847,6 +2359,19 @@ const StockPurchasesPage: React.FC = () => {
           <div className="bg-primary-50/70 border border-primary-200 rounded-xl p-3 text-xs text-primary-800">
             <span className="font-bold">⚡ Direct Total Quantity Mode:</span> Simply enter the total quantity and price. No need to select perfume names or categories. The purchased units add straight to your total stock pool.
           </div>
+
+          {activeAccountId === 'all' && !editingPurchase && accounts.length > 0 && (
+            <div>
+              <label className="label">Business Account (GSTIN) *</label>
+              <select {...register('businessAccount')} className="select" required>
+                {accounts.map(acc => (
+                  <option key={acc._id} value={acc._id}>
+                    {acc.tradeName || acc.name} ({acc.gstin})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -2003,7 +2528,23 @@ const StockPurchasesPage: React.FC = () => {
                   <button
                     onClick={() => {
                       const p = activeViewingPurchase;
-                      openRecordPayment(p);
+                      const vend = typeof p.vendor === 'object' ? p.vendor : vendors.find(v => v._id === p.vendor);
+                      const paidAmt = p.paidAmount !== undefined ? p.paidAmount : (p.paymentStatus === 'paid' ? p.totalAmount : 0);
+                      const dueAmt = p.dueAmount !== undefined ? p.dueAmount : Math.max(0, p.totalAmount - paidAmt);
+                      openRecordBillPayment({
+                        kind: 'stock',
+                        _id: p._id,
+                        date: p.purchaseDate,
+                        vendorId: typeof p.vendor === 'object' ? p.vendor._id : p.vendor,
+                        vendorName: (vend as Vendor)?.name || '—',
+                        invoiceNumber: p.vendorInvoiceNumber,
+                        categoryOrQtyLabel: `${p.totalQuantity || 0}u`,
+                        totalAmount: p.totalAmount,
+                        paidAmount: paidAmt,
+                        dueAmount: dueAmt,
+                        paymentStatus: p.paymentStatus,
+                        stockPurchase: p,
+                      });
                     }}
                     className="btn-primary bg-emerald-600 hover:bg-emerald-700 inline-flex items-center gap-1.5 text-xs px-3.5 py-1.5"
                   >
@@ -2016,7 +2557,7 @@ const StockPurchasesPage: React.FC = () => {
                     const vId = typeof vend === 'object' ? vend._id : vend;
                     if (vId) {
                       setViewingPurchase(null);
-                      openLedgerForVendor(vId as string);
+                      openLedgerPopupForVendor(vId as string);
                     }
                   }}
                   className="px-3 py-1.5 rounded-lg border border-primary-300 text-primary-700 hover:bg-primary-50 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
@@ -2120,7 +2661,23 @@ const StockPurchasesPage: React.FC = () => {
                     </h3>
                     {due > 0 && (
                       <button
-                        onClick={() => openRecordPayment(activeViewingPurchase)}
+                        onClick={() => {
+                          const p = activeViewingPurchase;
+                          openRecordBillPayment({
+                            kind: 'stock',
+                            _id: p._id,
+                            date: p.purchaseDate,
+                            vendorId: typeof p.vendor === 'object' ? p.vendor._id : p.vendor,
+                            vendorName: vend?.name || '—',
+                            invoiceNumber: p.vendorInvoiceNumber,
+                            categoryOrQtyLabel: `${p.totalQuantity || 0}u`,
+                            totalAmount: p.totalAmount,
+                            paidAmount: paid,
+                            dueAmount: due,
+                            paymentStatus: p.paymentStatus,
+                            stockPurchase: p,
+                          });
+                        }}
                         className="text-xs text-emerald-700 hover:text-emerald-800 font-semibold inline-flex items-center gap-1 hover:underline"
                       >
                         <Plus className="w-3.5 h-3.5" /> Add Payment
@@ -2137,7 +2694,23 @@ const StockPurchasesPage: React.FC = () => {
                       </p>
                       {due > 0 && (
                         <button
-                          onClick={() => openRecordPayment(activeViewingPurchase)}
+                          onClick={() => {
+                            const p = activeViewingPurchase;
+                            openRecordBillPayment({
+                              kind: 'stock',
+                              _id: p._id,
+                              date: p.purchaseDate,
+                              vendorId: typeof p.vendor === 'object' ? p.vendor._id : p.vendor,
+                              vendorName: vend?.name || '—',
+                              invoiceNumber: p.vendorInvoiceNumber,
+                              categoryOrQtyLabel: `${p.totalQuantity || 0}u`,
+                              totalAmount: p.totalAmount,
+                              paidAmount: paid,
+                              dueAmount: due,
+                              paymentStatus: p.paymentStatus,
+                              stockPurchase: p,
+                            });
+                          }}
                           className="btn-primary mt-2 text-xs py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700"
                         >
                           <CreditCard className="w-3.5 h-3.5 mr-1" /> Record First Payment
@@ -2271,6 +2844,42 @@ const StockPurchasesPage: React.FC = () => {
         }}
         confirmText={deleteMut.isPending ? 'Deleting...' : 'Delete'}
         isLoading={deleteMut.isPending}
+        isDangerous
+      />
+
+      {/* Delete General Payable Confirmation */}
+      <ConfirmDialog
+        isOpen={!!deletePayableId}
+        title="Delete Payable Entry"
+        message="Remove this payable entry from your accounts payable ledger? Any batch payments linked to it will become advance credits."
+        onConfirm={() => {
+          if (deletePayableId && !deletePayableMut.isPending) {
+            deletePayableMut.mutate(deletePayableId);
+          }
+        }}
+        onCancel={() => {
+          if (!deletePayableMut.isPending) setDeletePayableId(null);
+        }}
+        confirmText={deletePayableMut.isPending ? 'Deleting...' : 'Delete Payable'}
+        isLoading={deletePayableMut.isPending}
+        isDangerous
+      />
+
+      {/* Delete / Reverse Unified Vendor Payment Confirmation */}
+      <ConfirmDialog
+        isOpen={!!deleteUnifiedPaymentTarget}
+        title="Reverse & Delete Vendor Payment?"
+        message={`Delete payment ${deleteUnifiedPaymentTarget?.paymentNumber || ''} of ${formatCurrency(deleteUnifiedPaymentTarget?.amount || 0)} to ${deleteUnifiedPaymentTarget?.vendor?.name || 'vendor'}? All settled bills will reopen as due balances.`}
+        onConfirm={() => {
+          if (deleteUnifiedPaymentTarget && !deleteUnifiedPaymentMut.isPending) {
+            deleteUnifiedPaymentMut.mutate(deleteUnifiedPaymentTarget);
+          }
+        }}
+        onCancel={() => {
+          if (!deleteUnifiedPaymentMut.isPending) setDeleteUnifiedPaymentTarget(null);
+        }}
+        confirmText={deleteUnifiedPaymentMut.isPending ? 'Reversing...' : 'Reverse & Delete'}
+        isLoading={deleteUnifiedPaymentMut.isPending}
         isDangerous
       />
     </div>

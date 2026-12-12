@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from 'react-router-dom';
 import {
   Wallet,
   Clock,
@@ -27,12 +28,15 @@ import {
   ShieldAlert,
   FileWarning,
   AlertTriangle,
+  BookOpen,
 } from 'lucide-react';
 import { paymentsApi } from '../services/payments.service';
+import { stockPurchasesApi } from '../services/inventory.service';
 import { useAccountStore } from '../store/accountStore';
 import { formatCurrency, formatDate, paiseToRupees } from '../lib/utils';
 import { RecordPaymentModal } from '../components/ui/RecordPaymentModal';
 import { PaymentImportModal } from '../components/ui/PaymentImportModal';
+import RecordVendorPaymentModal from '../components/ui/RecordVendorPaymentModal';
 import { ConfirmDialog, LoadingSpinner, EmptyState } from '../components/ui/Feedback';
 import { Pagination } from '../components/ui/Pagination';
 import toast from 'react-hot-toast';
@@ -40,11 +44,13 @@ import type { Payment, PaymentDaySummary, ReconciliationData, UnsettledOrder, Pa
 
 export const PaymentsPage: React.FC = () => {
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const { activeAccountId, getActiveAccount } = useAccountStore();
   const activeAccount = getActiveAccount();
 
   // Primary Tab Switcher
-  const [activeMainTab, setActiveMainTab] = useState<'payouts' | 'reconciliation'>('payouts');
+  const [activeMainTab, setActiveMainTab] = useState<'payouts' | 'reconciliation' | 'vendor_payables'>('payouts');
+  const [isVendorPayModalOpen, setIsVendorPayModalOpen] = useState(false);
 
   // Modals
   const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
@@ -83,6 +89,29 @@ export const PaymentsPage: React.FC = () => {
   });
 
   const reconData = reconRes?.data?.data;
+
+  // Vendor Payables Summary & Payments Outflow Queries
+  const { data: apSummaryRes } = useQuery({
+    queryKey: ['accounting-summary', activeAccountId],
+    queryFn: () =>
+      stockPurchasesApi.getAccountingSummary({
+        accountId: activeAccountId === 'all' ? undefined : activeAccountId,
+      }),
+  });
+  const apSummary = apSummaryRes?.data?.data;
+
+  const { data: vendorPaymentsRes, isLoading: isVendorPayLoading } = useQuery({
+    queryKey: ['vendor-payments', { accountId: activeAccountId === 'all' ? undefined : activeAccountId, page: 1, limit: 25 }],
+    queryFn: () =>
+      stockPurchasesApi
+        .listVendorPayments({
+          accountId: activeAccountId === 'all' ? undefined : activeAccountId,
+          page: 1,
+          limit: 25,
+        })
+        .then((res) => res.data),
+    enabled: activeMainTab === 'vendor_payables',
+  });
 
   // Filtered Unsettled Orders (>15d)
   const filteredUnsettled = useMemo(() => {
@@ -399,6 +428,24 @@ export const PaymentsPage: React.FC = () => {
           {reconData && (reconData.summary.unsettledOrdersCount > 0 || reconData.summary.wrongfulReturnsCount > 0) && (
             <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-100 text-rose-700 animate-pulse">
               {reconData.summary.unsettledOrdersCount + reconData.summary.wrongfulReturnsCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveMainTab('vendor_payables')}
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold border-b-2 transition cursor-pointer ${
+            activeMainTab === 'vendor_payables'
+              ? 'border-emerald-600 text-emerald-700'
+              : 'border-transparent text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          <Truck className="w-4 h-4" />
+          <span>Vendor Payments &amp; Payables</span>
+          {(apSummary?.totalDue || 0) > 0 && (
+            <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-100 text-amber-800">
+              Due: {formatCurrency(apSummary?.totalDue || 0)}
             </span>
           )}
         </button>
@@ -1379,6 +1426,130 @@ export const PaymentsPage: React.FC = () => {
         </div>
       )}
 
+      {/* VIEW TAB 3: VENDOR PAYMENTS & PAYABLES (MONEY OUT) */}
+      {activeMainTab === 'vendor_payables' && (
+        <div className="space-y-5">
+          {/* Summary Strip + Actions */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-xl border border-gray-200 shadow-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 sm:gap-8">
+              <div>
+                <span className="text-[11px] font-bold text-gray-500 uppercase block">Total Vendor Bills (Dr)</span>
+                <span className="text-lg font-extrabold text-gray-900">
+                  {formatCurrency(apSummary?.totalInvoiced ?? apSummary?.totalPurchased ?? 0)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] font-bold text-gray-500 uppercase block">Total Paid (Cr)</span>
+                <span className="text-lg font-extrabold text-emerald-700">
+                  {formatCurrency(apSummary?.totalPaid ?? 0)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] font-bold text-rose-500 uppercase block">Net Payable Due</span>
+                <span className="text-lg font-extrabold text-rose-600">
+                  {formatCurrency(apSummary?.totalDue ?? 0)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => navigate('/stock-purchases?tab=ledger')}
+                className="px-3 py-2 text-xs font-semibold rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-gray-700 flex items-center gap-1.5 cursor-pointer"
+              >
+                <BookOpen className="w-4 h-4 text-primary-600" />
+                Open Full Khaata Ledger
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsVendorPayModalOpen(true)}
+                className="px-3.5 py-2 text-xs font-bold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Add Vendor Payment
+              </button>
+            </div>
+          </div>
+
+          {/* Date-wise Vendor Payments History */}
+          <div className="bg-white rounded-xl border border-gray-200 shadow-xs overflow-hidden">
+            <div className="p-4 border-b border-gray-100 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-gray-900">Vendor Payments Paid (By Date)</h3>
+              <span className="text-xs text-gray-500">
+                {vendorPaymentsRes?.summary?.paymentCount || 0} entries · Total Paid: {formatCurrency(vendorPaymentsRes?.summary?.totalPaidAmount || 0)}
+              </span>
+            </div>
+            {isVendorPayLoading ? (
+              <LoadingSpinner />
+            ) : !vendorPaymentsRes || vendorPaymentsRes.payments.length === 0 ? (
+              <EmptyState
+                title="No vendor payments recorded yet"
+                description="Click 'Add Vendor Payment' to record a payment (e.g. ₹10,000 paid on any date to your supplier)."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-gray-50 text-gray-500 font-semibold border-b border-gray-200">
+                    <tr>
+                      <th className="p-3">Payment Date</th>
+                      <th className="p-3">Voucher / UTR</th>
+                      <th className="p-3">Vendor</th>
+                      <th className="p-3">Paid By &amp; Mode</th>
+                      <th className="p-3">Applied Bills</th>
+                      <th className="p-3 text-right">Amount Paid (Cr)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {vendorPaymentsRes.payments.map((pay) => (
+                      <tr key={pay._id} className="hover:bg-emerald-50/20">
+                        <td className="p-3 font-semibold text-gray-900 whitespace-nowrap">{formatDate(pay.paymentDate)}</td>
+                        <td className="p-3 font-mono">
+                          <div className="font-semibold text-gray-800">{pay.paymentNumber || '—'}</div>
+                          {pay.referenceNumber && <div className="text-[10px] text-gray-400">UTR: {pay.referenceNumber}</div>}
+                        </td>
+                        <td className="p-3 font-bold text-gray-900">{pay.vendor?.name || 'Vendor'}</td>
+                        <td className="p-3">
+                          {pay.paidBy === 'partner' && pay.paidByPartner?.name ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                              👤 {pay.paidByPartner.name}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 font-semibold">
+                              🏢 Business Account
+                            </span>
+                          )}
+                          <span className="block text-[10px] text-gray-400 font-mono mt-0.5">
+                            {pay.paymentMode.replace(/_/g, ' ').toUpperCase()}
+                          </span>
+                        </td>
+                        <td className="p-3">
+                          <div className="flex flex-wrap gap-1">
+                            {(pay.allocations || []).map((a, i) => (
+                              <span key={`${a.targetId}-${i}`} className="px-1.5 py-0.5 bg-gray-100 rounded border border-gray-200 font-mono text-[10px]">
+                                #{a.invoiceNumber || a.targetId.slice(-4)} ({formatCurrency(a.amount)})
+                              </span>
+                            ))}
+                            {pay.unallocatedAmount > 0 && (
+                              <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded border border-indigo-200 font-semibold text-[10px]">
+                                Adv: {formatCurrency(pay.unallocatedAmount)}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-3 text-right font-extrabold text-emerald-700 text-sm whitespace-nowrap">
+                          {formatCurrency(pay.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Record / Edit Payment Modal */}
       {isRecordModalOpen && (
         <RecordPaymentModal
@@ -1398,6 +1569,13 @@ export const PaymentsPage: React.FC = () => {
           onClose={() => setIsImportModalOpen(false)}
         />
       )}
+
+      {/* Record Vendor Payment Modal */}
+      <RecordVendorPaymentModal
+        isOpen={isVendorPayModalOpen}
+        onClose={() => setIsVendorPayModalOpen(false)}
+        vendorSummaries={apSummary?.vendors}
+      />
 
       {/* Delete Confirmation Dialog */}
       {deletePaymentId && (

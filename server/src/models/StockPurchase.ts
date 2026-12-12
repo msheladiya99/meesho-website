@@ -11,6 +11,7 @@ export type PaymentMode = 'upi' | 'bank_transfer' | 'cash' | 'cheque' | 'partner
 
 export interface IStockPurchasePayment {
   _id?: mongoose.Types.ObjectId;
+  paymentBatchId?: mongoose.Types.ObjectId;
   amount: number;             // paise
   paymentDate: Date;
   paidBy: 'business' | 'partner';
@@ -45,6 +46,7 @@ export interface IStockPurchase extends Document {
 }
 
 const stockPurchasePaymentSchema = new Schema<IStockPurchasePayment>({
+  paymentBatchId: { type: Schema.Types.ObjectId, ref: 'VendorPayment', index: true },
   amount: { type: Number, required: true, min: 1 },
   paymentDate: { type: Date, default: Date.now },
   paidBy: { type: String, enum: ['business', 'partner'], default: 'business' },
@@ -92,6 +94,8 @@ const stockPurchaseSchema = new Schema<IStockPurchase>({
 stockPurchaseSchema.pre('save', function () {
   if (Array.isArray(this.payments) && this.payments.length > 0) {
     this.paidAmount = this.payments.reduce((sum, p) => sum + (p.amount || 0), 0);
+  } else if (this.isModified('payments') && (!this.payments || this.payments.length === 0) && !this.isNew) {
+    this.paidAmount = 0;
   }
   this.dueAmount = Math.max(0, (this.totalAmount || 0) - (this.paidAmount || 0));
   if ((this.paidAmount || 0) <= 0) {

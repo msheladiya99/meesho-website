@@ -1,6 +1,8 @@
 import { Router, Response } from 'express';
 import mongoose from 'mongoose';
 import { StockPurchase } from '../models/StockPurchase';
+import { VendorPayable } from '../models/VendorPayable';
+import { VendorPayment } from '../models/VendorPayment';
 import { Product } from '../models/Product';
 import { StockMovement } from '../models/StockMovement';
 import { Expense } from '../models/Expense';
@@ -9,6 +11,16 @@ import { Vendor } from '../models/Vendor';
 import { authenticate, requireManagerOrAdmin, enforceAccountAccess, AuthRequest } from '../middleware/auth';
 import { createAuditLog } from '../services/audit.service';
 import { recordStockMovement, reverseMovementsByReference } from '../services/inventory.service';
+import {
+  buildAccountFilter,
+  buildPayableLedger,
+  createPartnerExpenseForVendorPayment,
+  deleteUnifiedVendorPayment,
+  generateVendorPaymentNumber,
+  getAccountingSummaryData,
+  listUnifiedVendorPayments,
+  recordUnifiedVendorPayment,
+} from '../services/payableLedger.service';
 
 const router = Router();
 router.use(authenticate);
@@ -82,7 +94,7 @@ export function calculateNextInvoiceNumber(invoices: (string | undefined | null)
 // GET /api/stock-purchases
 router.get('/', enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { accountId, startDate, endDate, page = '1', limit = '100' } = req.query as Record<string, string>;
+    const { accountId, startDate, endDate, page = '1', limit = '500' } = req.query as Record<string, string>;
     const filter: Record<string, unknown> = { isDeleted: false, ...accountFilter(accountId, req.allowedAccountIds) };
     if (startDate || endDate) {
       filter.purchaseDate = {};
@@ -115,89 +127,16 @@ router.get('/', enforceAccountAccess, async (req: AuthRequest, res: Response): P
 router.get('/accounting-summary', enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { accountId, startDate, endDate } = req.query as Record<string, string>;
-    const filter: Record<string, unknown> = { isDeleted: false, ...accountFilter(accountId, req.allowedAccountIds) };
-    if (startDate || endDate) {
-      filter.purchaseDate = {};
-      if (startDate) (filter.purchaseDate as Record<string, unknown>)['$gte'] = new Date(startDate);
-      if (endDate) (filter.purchaseDate as Record<string, unknown>)['$lte'] = new Date(endDate + 'T23:59:59.999Z');
-    }
-
-    const purchases = await StockPurchase.find(filter)
-      .populate('vendor', 'name phone')
-      .lean();
-
-    let totalPurchased = 0;
-    let totalPaid = 0;
-    let totalDue = 0;
-    let paidCount = 0;
-    let partialCount = 0;
-    let unpaidCount = 0;
-
-    const vendorMap = new Map<string, {
-      vendorId: string;
-      vendorName: string;
-      vendorPhone?: string;
-      totalPurchased: number;
-      totalPaid: number;
-      totalDue: number;
-      invoiceCount: number;
-      unpaidCount: number;
-    }>();
-
-    for (const p of purchases) {
-      const pTotal = p.totalAmount || 0;
-      const pPaid = p.paidAmount ?? (p.paymentStatus === 'paid' ? pTotal : 0);
-      const pDue = p.dueAmount ?? Math.max(0, pTotal - pPaid);
-
-      totalPurchased += pTotal;
-      totalPaid += pPaid;
-      totalDue += pDue;
-
-      if (p.paymentStatus === 'paid') paidCount++;
-      else if (p.paymentStatus === 'partial') partialCount++;
-      else unpaidCount++;
-
-      const vendorObj = (p.vendor && typeof p.vendor === 'object') ? (p.vendor as any) : null;
-      const vendorId = vendorObj?._id ? vendorObj._id.toString() : (p.vendor ? p.vendor.toString() : 'unknown');
-      const vendorName = vendorObj?.name || 'Unknown Vendor';
-      const vendorPhone = vendorObj?.phone || '';
-
-      const existingV = vendorMap.get(vendorId) || {
-        vendorId,
-        vendorName,
-        vendorPhone,
-        totalPurchased: 0,
-        totalPaid: 0,
-        totalDue: 0,
-        invoiceCount: 0,
-        unpaidCount: 0,
-      };
-
-      existingV.totalPurchased += pTotal;
-      existingV.totalPaid += pPaid;
-      existingV.totalDue += pDue;
-      existingV.invoiceCount += 1;
-      if (p.paymentStatus !== 'paid') {
-        existingV.unpaidCount += 1;
-      }
-
-      vendorMap.set(vendorId, existingV);
-    }
-
-    const vendors = Array.from(vendorMap.values()).sort((a, b) => b.totalDue - a.totalDue);
+    const summary = await getAccountingSummaryData({
+      accountId,
+      allowedAccounts: req.allowedAccountIds,
+      startDate,
+      endDate,
+    });
 
     res.json({
       success: true,
-      data: {
-        totalPurchased,
-        totalPaid,
-        totalDue,
-        totalPurchases: purchases.length,
-        paidCount,
-        partialCount,
-        unpaidCount,
-        vendors,
-      },
+      data: summary,
     });
   } catch (err) {
     res.status(500).json({ success: false, message: (err as Error).message });
@@ -232,140 +171,396 @@ router.get('/next-invoice-number', enforceAccountAccess, async (req: AuthRequest
   }
 });
 
+// GET /api/stock-purchases/payable-ledger
+// Master ledger supporting vendorId='all' (all vendors combined) or specific vendorId
+router.get('/payable-ledger', enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { accountId, vendorId = 'all', entryType = 'all', startDate, endDate, search } = req.query as Record<string, string>;
+    const ledger = await buildPayableLedger({
+      accountId,
+      allowedAccounts: req.allowedAccountIds,
+      vendorId,
+      entryType,
+      startDate,
+      endDate,
+      search,
+    });
+    res.json({ success: true, data: ledger });
+  } catch (err) {
+    res.status(400).json({ success: false, message: (err as Error).message });
+  }
+});
+
+// GET /api/stock-purchases/vendor-payments
+// Date-wise log of all payments paid to vendors
+router.get('/vendor-payments', enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { accountId, vendorId, startDate, endDate, paidBy, paymentMode, search, page, limit } = req.query as Record<string, string>;
+    const result = await listUnifiedVendorPayments({
+      accountId,
+      allowedAccounts: req.allowedAccountIds,
+      vendorId,
+      startDate,
+      endDate,
+      paidBy,
+      paymentMode,
+      search,
+      page: page ? parseInt(page, 10) : 1,
+      limit: limit ? parseInt(limit, 10) : 25,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, message: (err as Error).message });
+  }
+});
+
+// POST /api/stock-purchases/vendor-payments
+// Record a payment to a vendor (supports FIFO auto-allocation, specific bills, or on-account advance)
+router.post('/vendor-payments', requireManagerOrAdmin, enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const {
+      businessAccount,
+      accountId,
+      vendorId,
+      amount,
+      paymentDate,
+      paymentMode,
+      paidBy,
+      paidByPartner,
+      referenceNumber,
+      notes,
+      allocationMode,
+      selectedBills,
+      allowAdvance,
+    } = req.body;
+
+    const result = await recordUnifiedVendorPayment({
+      businessAccount: businessAccount || accountId,
+      allowedAccounts: req.allowedAccountIds,
+      vendorId,
+      amount,
+      paymentDate,
+      paymentMode,
+      paidBy,
+      paidByPartner,
+      referenceNumber,
+      notes,
+      allocationMode: allocationMode || 'fifo',
+      selectedBills,
+      allowAdvance: allowAdvance !== undefined ? Boolean(allowAdvance) : true,
+      userId: req.user?._id?.toString(),
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `Recorded payment of ₹${(result.totalPaid / 100).toFixed(2)}`,
+      data: result,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: (err as Error).message });
+  }
+});
+
+// DELETE /api/stock-purchases/vendor-payments/:paymentId
+router.delete('/vendor-payments/:paymentId', requireManagerOrAdmin, async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    await deleteUnifiedVendorPayment(
+      req.params.paymentId as string,
+      req.user?.allowedAccounts,
+      req.user?.role === 'admin',
+      req.user?._id?.toString()
+    );
+    res.json({ success: true, message: 'Vendor payment deleted and bill balances restored' });
+  } catch (err) {
+    const msg = (err as Error).message || 'Failed to delete payment';
+    const status = msg.includes('permitted') ? 403 : msg.includes('not found') ? 404 : 400;
+    res.status(status).json({ success: false, message: msg });
+  }
+});
+
+// GET /api/stock-purchases/payables
+// List general (non-stock) VendorPayable bills
+router.get('/payables', enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { accountId, vendorId, startDate, endDate, status } = req.query as Record<string, string>;
+    const filter: Record<string, unknown> = {
+      isDeleted: false,
+      ...buildAccountFilter(accountId, req.allowedAccountIds),
+    };
+    if (vendorId && vendorId !== 'all' && mongoose.Types.ObjectId.isValid(vendorId)) {
+      filter.vendor = new mongoose.Types.ObjectId(vendorId);
+    }
+    if (status && status !== 'all') {
+      filter.paymentStatus = status;
+    }
+    if (startDate || endDate) {
+      filter.payableDate = {};
+      if (startDate) (filter.payableDate as Record<string, unknown>).$gte = new Date(startDate);
+      if (endDate) (filter.payableDate as Record<string, unknown>).$lte = new Date(endDate + 'T23:59:59.999Z');
+    }
+
+    const payables = await VendorPayable.find(filter)
+      .populate('vendor', 'name phone company')
+      .populate('businessAccount', 'name tradeName gstin')
+      .populate('payments.paidByPartner', 'name')
+      .sort({ payableDate: -1, createdAt: -1 })
+      .lean();
+
+    res.json({ success: true, data: payables });
+  } catch (err) {
+    res.status(500).json({ success: false, message: (err as Error).message });
+  }
+});
+
+// POST /api/stock-purchases/payables
+router.post('/payables', requireManagerOrAdmin, enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { businessAccount, vendor, payableDate, dueDate, billNumber, category, description, totalAmount, paymentStatus, notes } = req.body;
+    if (!businessAccount) {
+      res.status(400).json({ success: false, message: 'businessAccount is required' });
+      return;
+    }
+    if (!vendor || !mongoose.Types.ObjectId.isValid(vendor)) {
+      res.status(400).json({ success: false, message: 'Valid vendor is required' });
+      return;
+    }
+    const numTotal = Math.round(Number(totalAmount));
+    if (!numTotal || numTotal <= 0) {
+      res.status(400).json({ success: false, message: 'Total payable amount must be greater than 0' });
+      return;
+    }
+
+    const statusInput = paymentStatus || 'unpaid';
+    const paidInitial = statusInput === 'paid' ? numTotal : 0;
+    const dueInitial = statusInput === 'paid' ? 0 : numTotal;
+
+    const payable = await VendorPayable.create({
+      businessAccount,
+      vendor,
+      payableDate: payableDate ? new Date(payableDate) : new Date(),
+      dueDate: dueDate ? new Date(dueDate) : undefined,
+      billNumber: billNumber?.trim() || undefined,
+      category: category?.trim() || 'Other Payable',
+      description: description?.trim() || category?.trim() || 'Vendor Payable',
+      totalAmount: numTotal,
+      paidAmount: paidInitial,
+      dueAmount: dueInitial,
+      paymentStatus: statusInput,
+      payments: [],
+      notes: notes?.trim() || undefined,
+      createdBy: req.user?._id,
+    });
+
+    await createAuditLog({
+      action: 'CREATE',
+      resource: 'VendorPayable',
+      resourceId: payable._id.toString(),
+      userId: req.user?._id?.toString(),
+      details: `${payable.category}: ₹${(numTotal / 100).toFixed(2)}`,
+    });
+
+    const populated = await VendorPayable.findById(payable._id)
+      .populate('vendor', 'name phone company')
+      .populate('businessAccount', 'name tradeName gstin');
+
+    res.status(201).json({ success: true, data: populated });
+  } catch (err) {
+    res.status(400).json({ success: false, message: (err as Error).message });
+  }
+});
+
+// PUT /api/stock-purchases/payables/:payableId
+router.put('/payables/:payableId', requireManagerOrAdmin, enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
+  const payableId = req.params.payableId as string;
+  if (!mongoose.Types.ObjectId.isValid(payableId)) {
+    res.status(400).json({ success: false, message: 'Invalid payable ID' });
+    return;
+  }
+  try {
+    const existing = await VendorPayable.findById(payableId);
+    if (!existing || existing.isDeleted) {
+      res.status(404).json({ success: false, message: 'Payable record not found' });
+      return;
+    }
+    if (req.user?.role !== 'admin') {
+      const accId = (existing.businessAccount as any)?._id?.toString() || existing.businessAccount?.toString();
+      if (accId && !req.user?.allowedAccounts?.includes(accId)) {
+        res.status(403).json({ success: false, message: 'Access to this account is not permitted' });
+        return;
+      }
+    }
+
+    const { vendor, payableDate, dueDate, billNumber, category, description, totalAmount, paymentStatus, notes } = req.body;
+    if (vendor && mongoose.Types.ObjectId.isValid(vendor)) existing.vendor = vendor;
+    if (payableDate) existing.payableDate = new Date(payableDate);
+    if (dueDate !== undefined) existing.dueDate = dueDate ? new Date(dueDate) : undefined;
+    if (billNumber !== undefined) existing.billNumber = billNumber?.trim() || undefined;
+    if (category) existing.category = category.trim();
+    if (description !== undefined) existing.description = description.trim();
+    if (totalAmount !== undefined) {
+      const numTotal = Math.round(Number(totalAmount));
+      if (!numTotal || numTotal <= 0) {
+        res.status(400).json({ success: false, message: 'Total payable amount must be greater than 0' });
+        return;
+      }
+      existing.totalAmount = numTotal;
+    }
+    if (paymentStatus && (!existing.payments || existing.payments.length === 0)) {
+      if (paymentStatus === 'paid') {
+        existing.paidAmount = existing.totalAmount;
+      } else if (paymentStatus === 'unpaid') {
+        existing.paidAmount = 0;
+      }
+    }
+    if (notes !== undefined) existing.notes = notes?.trim() || undefined;
+
+    await existing.save();
+
+    const populated = await VendorPayable.findById(existing._id)
+      .populate('vendor', 'name phone company')
+      .populate('businessAccount', 'name tradeName gstin')
+      .populate('payments.paidByPartner', 'name');
+
+    await createAuditLog({ action: 'UPDATE', resource: 'VendorPayable', resourceId: payableId, userId: req.user?._id?.toString() });
+    res.json({ success: true, data: populated });
+  } catch (err) {
+    res.status(400).json({ success: false, message: (err as Error).message });
+  }
+});
+
+// POST /api/stock-purchases/payables/:payableId/payments
+router.post('/payables/:payableId/payments', requireManagerOrAdmin, async (req: AuthRequest, res: Response): Promise<void> => {
+  const payableId = req.params.payableId as string;
+  if (!mongoose.Types.ObjectId.isValid(payableId)) {
+    res.status(400).json({ success: false, message: 'Invalid payable ID' });
+    return;
+  }
+  try {
+    const payable = await VendorPayable.findById(payableId).populate('vendor', 'name');
+    if (!payable || payable.isDeleted) {
+      res.status(404).json({ success: false, message: 'Payable record not found' });
+      return;
+    }
+
+    if (req.user?.role !== 'admin') {
+      const accId = (payable.businessAccount as any)?._id?.toString() || payable.businessAccount?.toString();
+      if (accId && !req.user?.allowedAccounts?.includes(accId)) {
+        res.status(403).json({ success: false, message: 'Access to this account is not permitted' });
+        return;
+      }
+    }
+
+    const { amount, paymentDate, paymentMode, paidBy, paidByPartner, referenceNumber, notes } = req.body;
+    const numAmount = Math.round(Number(amount));
+    if (!numAmount || numAmount <= 0) {
+      res.status(400).json({ success: false, message: 'Payment amount must be greater than 0' });
+      return;
+    }
+
+    const currentDue = payable.dueAmount ?? Math.max(0, payable.totalAmount - (payable.paidAmount || 0));
+    if (numAmount > currentDue) {
+      res.status(400).json({
+        success: false,
+        message: `Payment amount (₹${(numAmount / 100).toFixed(2)}) exceeds remaining balance due of ₹${(currentDue / 100).toFixed(2)}`,
+      });
+      return;
+    }
+
+    const vendorId = (payable.vendor as any)?._id?.toString() || payable.vendor.toString();
+    await recordUnifiedVendorPayment({
+      businessAccount: payable.businessAccount.toString(),
+      allowedAccounts: req.user?.allowedAccounts,
+      vendorId,
+      amount: numAmount,
+      paymentDate,
+      paymentMode,
+      paidBy,
+      paidByPartner,
+      referenceNumber,
+      notes,
+      allocationMode: 'specific',
+      selectedBills: [{ targetType: 'VendorPayable', targetId: payable._id.toString(), amount: numAmount }],
+      allowAdvance: false,
+      userId: req.user?._id?.toString(),
+    });
+
+    const refreshed = await VendorPayable.findById(payable._id)
+      .populate('vendor', 'name phone company')
+      .populate('businessAccount', 'name tradeName gstin')
+      .populate('payments.paidByPartner', 'name');
+
+    res.json({ success: true, data: refreshed, message: 'Payable payment recorded successfully' });
+  } catch (err) {
+    res.status(400).json({ success: false, message: (err as Error).message });
+  }
+});
+
+// DELETE /api/stock-purchases/payables/:payableId
+router.delete('/payables/:payableId', requireManagerOrAdmin, async (req: AuthRequest, res: Response): Promise<void> => {
+  const payableId = req.params.payableId as string;
+  if (!mongoose.Types.ObjectId.isValid(payableId)) {
+    res.status(400).json({ success: false, message: 'Invalid payable ID' });
+    return;
+  }
+  try {
+    const payable = await VendorPayable.findById(payableId);
+    if (!payable || payable.isDeleted) {
+      res.status(404).json({ success: false, message: 'Payable record not found' });
+      return;
+    }
+    if (req.user?.role !== 'admin') {
+      const accId = (payable.businessAccount as any)?._id?.toString() || payable.businessAccount?.toString();
+      if (accId && !req.user?.allowedAccounts?.includes(accId)) {
+        res.status(403).json({ success: false, message: 'Access to this account is not permitted' });
+        return;
+      }
+    }
+    payable.isDeleted = true;
+    await payable.save();
+
+    // Reclassify any batch payment allocation for this deleted payable as unallocated advance credit
+    const affectedBatches = await VendorPayment.find({
+      isDeleted: false,
+      'allocations.targetId': new mongoose.Types.ObjectId(payableId),
+    });
+    for (const batch of affectedBatches) {
+      batch.allocations = (batch.allocations || []).filter((a) => a.targetId.toString() !== payableId);
+      batch.allocatedAmount = batch.allocations.reduce((s, a) => s + a.amount, 0);
+      batch.unallocatedAmount = Math.max(0, batch.amount - batch.allocatedAmount);
+      await batch.save();
+    }
+
+    await createAuditLog({ action: 'DELETE', resource: 'VendorPayable', resourceId: payableId, userId: req.user?._id?.toString() });
+    res.json({ success: true, message: 'Payable entry deleted' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: (err as Error).message });
+  }
+});
+
 // GET /api/stock-purchases/vendor/:vendorId/ledger
 router.get('/vendor/:vendorId/ledger', enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { vendorId } = req.params;
-    const { accountId, startDate, endDate } = req.query as Record<string, string>;
+    const { accountId, startDate, endDate, entryType } = req.query as Record<string, string>;
 
-    if (!vendorId || !mongoose.Types.ObjectId.isValid(vendorId as string)) {
+    if (!vendorId || (vendorId !== 'all' && !mongoose.Types.ObjectId.isValid(vendorId as string))) {
       res.status(400).json({ success: false, message: 'Invalid vendor ID' });
       return;
     }
 
-    const vendor = await Vendor.findById(vendorId);
-    if (!vendor) {
-      res.status(404).json({ success: false, message: 'Vendor not found' });
-      return;
-    }
-
-    const filter: Record<string, unknown> = {
-      isDeleted: false,
-      vendor: new mongoose.Types.ObjectId(vendorId as string),
-      ...accountFilter(accountId, req.allowedAccountIds),
-    };
-
-    if (startDate || endDate) {
-      filter.purchaseDate = {};
-      if (startDate) (filter.purchaseDate as Record<string, unknown>)['$gte'] = new Date(startDate);
-      if (endDate) (filter.purchaseDate as Record<string, unknown>)['$lte'] = new Date(endDate + 'T23:59:59.999Z');
-    }
-
-    const purchases = await StockPurchase.find(filter)
-      .populate('businessAccount', 'name')
-      .populate('payments.paidByPartner', 'name upiId')
-      .populate('payments.recordedBy', 'name email')
-      .sort({ purchaseDate: 1 });
-
-    interface LedgerEntry {
-      id: string;
-      date: string;
-      type: 'debit' | 'credit';
-      entryType: 'purchase' | 'payment';
-      invoiceNumber?: string;
-      description: string;
-      debit: number;
-      credit: number;
-      runningBalance: number;
-      paidBy?: 'business' | 'partner';
-      paymentMode?: string;
-      paidByPartner?: any;
-      referenceNumber?: string;
-      notes?: string;
-      purchaseId?: string;
-      paymentId?: string;
-    }
-
-    const entries: LedgerEntry[] = [];
-
-    for (const p of purchases) {
-      const pQty = p.totalQuantity || (Array.isArray(p.items) ? p.items.reduce((s, it) => s + (it.quantityPurchased || 0), 0) : 0);
-      entries.push({
-        id: `bill_${p._id}`,
-        date: p.purchaseDate.toISOString(),
-        type: 'debit',
-        entryType: 'purchase',
-        invoiceNumber: p.vendorInvoiceNumber || p._id.toString().slice(-6),
-        description: `Stock Purchase Bill #${p.vendorInvoiceNumber || p._id.toString().slice(-6)} (${pQty} units)`,
-        debit: p.totalAmount,
-        credit: 0,
-        runningBalance: 0,
-        purchaseId: p._id.toString(),
-        notes: p.notes,
-      });
-
-      if (Array.isArray(p.payments)) {
-        for (const pay of p.payments) {
-          entries.push({
-            id: `pay_${pay._id || Math.random()}`,
-            date: pay.paymentDate.toISOString(),
-            type: 'credit',
-            entryType: 'payment',
-            invoiceNumber: p.vendorInvoiceNumber || p._id.toString().slice(-6),
-            description: `Payment for Invoice #${p.vendorInvoiceNumber || p._id.toString().slice(-6)}`,
-            debit: 0,
-            credit: pay.amount,
-            runningBalance: 0,
-            paidBy: pay.paidBy || (pay.paidByPartner ? 'partner' : 'business'),
-            paymentMode: pay.paymentMode,
-            paidByPartner: pay.paidByPartner,
-            referenceNumber: pay.referenceNumber,
-            notes: pay.notes,
-            purchaseId: p._id.toString(),
-            paymentId: pay._id?.toString(),
-          });
-        }
-      }
-    }
-
-    entries.sort((a, b) => {
-      const timeDiff = new Date(a.date).getTime() - new Date(b.date).getTime();
-      if (timeDiff !== 0) return timeDiff;
-      if (a.type === 'debit' && b.type === 'credit') return -1;
-      if (a.type === 'credit' && b.type === 'debit') return 1;
-      return 0;
+    const ledger = await buildPayableLedger({
+      accountId,
+      allowedAccounts: req.allowedAccountIds,
+      vendorId: vendorId as string,
+      entryType: entryType || 'all',
+      startDate,
+      endDate,
     });
 
-    let runningBalance = 0;
-    let totalDebit = 0;
-    let totalCredit = 0;
-
-    for (const entry of entries) {
-      totalDebit += entry.debit;
-      totalCredit += entry.credit;
-      runningBalance += (entry.debit - entry.credit);
-      entry.runningBalance = runningBalance;
-    }
-
-    res.json({
-      success: true,
-      data: {
-        vendor: {
-          _id: vendor._id,
-          name: vendor.name,
-          phone: vendor.phone,
-          company: vendor.company,
-          gstin: vendor.gstin,
-        },
-        totalDebit,
-        totalCredit,
-        closingBalance: runningBalance,
-        totalPurchases: purchases.length,
-        entries,
-      },
-    });
+    res.json({ success: true, data: ledger });
   } catch (err) {
-    res.status(500).json({ success: false, message: (err as Error).message });
+    const msg = (err as Error).message || 'Failed to load ledger';
+    res.status(msg.includes('not found') ? 404 : 500).json({ success: false, message: msg });
   }
 });
 
@@ -373,135 +568,38 @@ router.get('/vendor/:vendorId/ledger', enforceAccountAccess, async (req: AuthReq
 router.post('/vendor/:vendorId/pay-due', requireManagerOrAdmin, enforceAccountAccess, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { vendorId } = req.params;
-    const { amount, paymentDate, paymentMode, paidBy, paidByPartner, referenceNumber, notes } = req.body;
+    const { amount, paymentDate, paymentMode, paidBy, paidByPartner, referenceNumber, notes, businessAccount, allowAdvance } = req.body;
+    const { accountId } = req.query as Record<string, string>;
 
-    if (!vendorId || !mongoose.Types.ObjectId.isValid(vendorId as string)) {
-      res.status(400).json({ success: false, message: 'Invalid vendor ID' });
-      return;
-    }
-
-    const numAmount = Math.round(Number(amount));
-    if (!numAmount || numAmount <= 0) {
-      res.status(400).json({ success: false, message: 'Payment amount must be greater than 0' });
-      return;
-    }
-
-    const vendor = await Vendor.findById(vendorId);
-    if (!vendor) {
-      res.status(404).json({ success: false, message: 'Vendor not found' });
-      return;
-    }
-
-    const purchases = await StockPurchase.find({
-      vendor: new mongoose.Types.ObjectId(vendorId as string),
-      isDeleted: false,
-      paymentStatus: { $ne: 'paid' },
-    }).sort({ purchaseDate: 1 });
-
-    if (purchases.length === 0) {
-      res.status(400).json({ success: false, message: 'No pending due balance found for this vendor' });
-      return;
-    }
-
-    const totalDue = purchases.reduce((sum, p) => {
-      const pPaid = p.paidAmount ?? (p.paymentStatus === 'paid' ? p.totalAmount : 0);
-      const pDue = p.dueAmount ?? Math.max(0, p.totalAmount - pPaid);
-      return sum + pDue;
-    }, 0);
-
-    if (numAmount > totalDue) {
-      res.status(400).json({
-        success: false,
-        message: `Payment amount (₹${(numAmount / 100).toFixed(2)}) exceeds total outstanding balance of ₹${(totalDue / 100).toFixed(2)}`,
-      });
-      return;
-    }
-
-    const isPartnerPaid = (paidBy === 'partner' || Boolean(paidByPartner));
-    let linkedExpenseId: mongoose.Types.ObjectId | undefined;
-
-    if (isPartnerPaid && paidByPartner) {
-      const partner = await Partner.findById(paidByPartner);
-      if (partner && partner.isActive) {
-        const activePartners = await Partner.find({ isActive: true });
-        const count = activePartners.length || 1;
-        const splitAmount = Math.floor(numAmount / count);
-        const remainder = numAmount - splitAmount * count;
-        const allocations = activePartners.map((p, idx) => ({
-          partner: p._id as mongoose.Types.ObjectId,
-          amount: splitAmount + (idx === 0 ? remainder : 0),
-          percent: Math.round((100 / count) * 100) / 100,
-        }));
-
-        const expense = await Expense.create({
-          businessAccount: purchases[0].businessAccount,
-          expenseDate: paymentDate ? new Date(paymentDate) : new Date(),
-          category: 'Stock Purchase',
-          description: `Vendor Due Payment: ${vendor.name}`,
-          amount: numAmount,
-          paidBy: 'partner',
-          paidByPartner: partner._id,
-          allocationMethod: 'equal',
-          allocations,
-          vendor: vendor.name,
-          paymentMethod: paymentMode ? paymentMode.replace(/_/g, ' ') : 'Partner Out of Pocket',
-          notes: notes ? `Vendor Payment Note: ${notes}` : `Paid on behalf of business for vendor ${vendor.name}`,
-          createdBy: req.user?._id,
-        });
-        linkedExpenseId = expense._id as mongoose.Types.ObjectId;
-      }
-    }
-
-    let remainingToApply = numAmount;
-    const modifiedPurchases = [];
-
-    for (const purchase of purchases) {
-      if (remainingToApply <= 0) break;
-
-      const pPaid = purchase.paidAmount ?? (purchase.paymentStatus === 'paid' ? purchase.totalAmount : 0);
-      const pDue = purchase.dueAmount ?? Math.max(0, purchase.totalAmount - pPaid);
-      if (pDue <= 0) continue;
-
-      const allocation = Math.min(remainingToApply, pDue);
-      remainingToApply -= allocation;
-
-      if (!Array.isArray(purchase.payments)) purchase.payments = [];
-      purchase.payments.push({
-        amount: allocation,
-        paymentDate: paymentDate ? new Date(paymentDate) : new Date(),
-        paidBy: isPartnerPaid ? 'partner' : 'business',
-        paymentMode: paymentMode || 'upi',
-        paidByPartner: (isPartnerPaid && paidByPartner) ? new mongoose.Types.ObjectId(paidByPartner) : undefined,
-        referenceNumber: referenceNumber?.trim() || undefined,
-        notes: notes ? `${notes} (Part of ₹${(numAmount / 100).toFixed(2)} vendor payment)` : `Vendor Due Payment`,
-        recordedBy: req.user?._id ? new mongoose.Types.ObjectId(req.user._id) : undefined,
-        linkedExpenseId,
-        createdAt: new Date(),
-      });
-
-      await purchase.save();
-      modifiedPurchases.push(purchase);
-    }
-
-    await createAuditLog({
-      action: 'UPDATE',
-      resource: 'VendorPayment',
-      resourceId: vendorId as string,
+    const result = await recordUnifiedVendorPayment({
+      businessAccount: businessAccount || accountId,
+      allowedAccounts: req.allowedAccountIds,
+      vendorId: vendorId as string,
+      amount,
+      paymentDate,
+      paymentMode,
+      paidBy,
+      paidByPartner,
+      referenceNumber,
+      notes,
+      allocationMode: 'fifo',
+      allowAdvance: allowAdvance !== undefined ? Boolean(allowAdvance) : true,
       userId: req.user?._id?.toString(),
     });
 
     res.json({
       success: true,
-      message: `Successfully paid ₹${(numAmount / 100).toFixed(2)} to ${vendor.name}`,
+      message: `Successfully paid ₹${(result.totalPaid / 100).toFixed(2)}`,
       data: {
-        totalPaid: numAmount,
-        allocatedInvoicesCount: modifiedPurchases.length,
-        remainingVendorDue: Math.max(0, totalDue - numAmount),
+        totalPaid: result.totalPaid,
+        allocatedInvoicesCount: result.allocatedInvoicesCount,
+        remainingVendorDue: result.remainingVendorDue,
+        vendorPayment: result.vendorPayment,
       },
     });
   } catch (err) {
     console.error('Error recording vendor payment:', err);
-    res.status(500).json({ success: false, message: (err as Error).message });
+    res.status(400).json({ success: false, message: (err as Error).message });
   }
 });
 
@@ -573,52 +671,62 @@ router.post('/:id/payments', requireManagerOrAdmin, async (req: AuthRequest, res
       return;
     }
 
+    const resolvedDate = paymentDate ? new Date(paymentDate) : new Date();
     const isPartnerPaid = (paidBy === 'partner' || Boolean(paidByPartner));
+    const vendorName = (purchase.vendor as any)?.name || 'Vendor';
+    const vendorIdStr = (purchase.vendor as any)?._id?.toString() || purchase.vendor.toString();
+    const invoiceLabel = purchase.vendorInvoiceNumber ? `#${purchase.vendorInvoiceNumber}` : purchase._id.toString().slice(-6);
+
     let linkedExpenseId: mongoose.Types.ObjectId | undefined;
-
-    // If payment is made out-of-pocket by a partner, record an Expense entry so it factors into partner settlements
     if (isPartnerPaid && paidByPartner) {
-      const partner = await Partner.findById(paidByPartner);
-      if (partner && partner.isActive) {
-        const activePartners = await Partner.find({ isActive: true });
-        const count = activePartners.length || 1;
-        const splitAmount = Math.floor(numAmount / count);
-        const remainder = numAmount - splitAmount * count;
-        const allocations = activePartners.map((p, idx) => ({
-          partner: p._id as mongoose.Types.ObjectId,
-          amount: splitAmount + (idx === 0 ? remainder : 0),
-          percent: Math.round((100 / count) * 100) / 100,
-        }));
-
-        const vendorName = (purchase.vendor as any)?.name || 'Vendor';
-        const invoiceLabel = purchase.vendorInvoiceNumber ? `#${purchase.vendorInvoiceNumber}` : purchase._id.toString().slice(-6);
-
-        const expense = await Expense.create({
-          businessAccount: purchase.businessAccount,
-          expenseDate: paymentDate ? new Date(paymentDate) : new Date(),
-          category: 'Stock Purchase',
-          description: `Stock Purchase Payment: Inv ${invoiceLabel} (${vendorName})`,
-          amount: numAmount,
-          paidBy: 'partner',
-          paidByPartner: partner._id,
-          allocationMethod: 'equal',
-          allocations,
-          vendor: vendorName,
-          paymentMethod: paymentMode ? paymentMode.replace(/_/g, ' ') : 'Partner Out of Pocket',
-          notes: notes ? `Purchase Payment Note: ${notes}` : `Paid on behalf of business for purchase invoice ${invoiceLabel}`,
-          createdBy: req.user?._id,
-        });
-        linkedExpenseId = expense._id as mongoose.Types.ObjectId;
-      }
+      linkedExpenseId = await createPartnerExpenseForVendorPayment({
+        businessAccount: purchase.businessAccount,
+        paidByPartnerId: paidByPartner,
+        amount: numAmount,
+        paymentDate: resolvedDate,
+        description: `Stock Purchase Payment: Inv ${invoiceLabel} (${vendorName})`,
+        vendorName,
+        paymentMode,
+        notes: notes ? `Purchase Payment Note: ${notes}` : `Paid on behalf of business for purchase invoice ${invoiceLabel}`,
+        createdBy: req.user?._id ? new mongoose.Types.ObjectId(req.user._id) : undefined,
+      });
     }
+
+    const batchId = new mongoose.Types.ObjectId();
+    await VendorPayment.create({
+      _id: batchId,
+      paymentNumber: generateVendorPaymentNumber(resolvedDate),
+      businessAccount: purchase.businessAccount,
+      vendor: new mongoose.Types.ObjectId(vendorIdStr),
+      paymentDate: resolvedDate,
+      amount: numAmount,
+      allocatedAmount: numAmount,
+      unallocatedAmount: 0,
+      paidBy: isPartnerPaid ? 'partner' : 'business',
+      paidByPartner: (isPartnerPaid && paidByPartner) ? new mongoose.Types.ObjectId(paidByPartner) : undefined,
+      paymentMode: paymentMode || 'upi',
+      referenceNumber: referenceNumber?.trim() || undefined,
+      notes: notes?.trim() || undefined,
+      allocations: [
+        {
+          targetType: 'StockPurchase',
+          targetId: purchase._id as mongoose.Types.ObjectId,
+          invoiceNumber: purchase.vendorInvoiceNumber || purchase._id.toString().slice(-6),
+          amount: numAmount,
+        },
+      ],
+      linkedExpenseId,
+      recordedBy: req.user?._id ? new mongoose.Types.ObjectId(req.user._id) : undefined,
+    });
 
     if (!Array.isArray(purchase.payments)) {
       purchase.payments = [];
     }
 
     purchase.payments.push({
+      paymentBatchId: batchId,
       amount: numAmount,
-      paymentDate: paymentDate ? new Date(paymentDate) : new Date(),
+      paymentDate: resolvedDate,
       paidBy: isPartnerPaid ? 'partner' : 'business',
       paymentMode: paymentMode || 'upi',
       paidByPartner: (isPartnerPaid && paidByPartner) ? new mongoose.Types.ObjectId(paidByPartner) : undefined,
@@ -672,6 +780,14 @@ router.delete('/:id/payments/:paymentId', requireManagerOrAdmin, async (req: Aut
       return;
     }
 
+    if (req.user?.role !== 'admin') {
+      const purAccId = (purchase.businessAccount as any)?._id?.toString() || purchase.businessAccount?.toString();
+      if (purAccId && !req.user?.allowedAccounts?.includes(purAccId)) {
+        res.status(403).json({ success: false, message: 'Access to this account is not permitted' });
+        return;
+      }
+    }
+
     const paymentIndex = (purchase.payments || []).findIndex(
       p => p._id && p._id.toString() === paymentId
     );
@@ -682,12 +798,31 @@ router.delete('/:id/payments/:paymentId', requireManagerOrAdmin, async (req: Aut
 
     const removedPayment = purchase.payments![paymentIndex];
 
-    // If there is a linked expense, soft-delete it
-    if (removedPayment.linkedExpenseId) {
+    // Sync parent VendorPayment batch if linked
+    if (removedPayment.paymentBatchId) {
+      const vp = await VendorPayment.findById(removedPayment.paymentBatchId);
+      if (vp && !vp.isDeleted) {
+        if ((vp.allocations || []).length <= 1 && (vp.unallocatedAmount || 0) === 0) {
+          vp.isDeleted = true;
+          if (vp.linkedExpenseId) {
+            await Expense.findByIdAndUpdate(vp.linkedExpenseId, { isDeleted: true });
+          }
+          await vp.save();
+        } else {
+          vp.allocations = (vp.allocations || []).filter(
+            (a) => !(a.targetId.toString() === purchaseId && a.amount === removedPayment.amount)
+          );
+          vp.allocatedAmount = vp.allocations.reduce((s, a) => s + a.amount, 0);
+          vp.unallocatedAmount = Math.max(0, vp.amount - vp.allocatedAmount);
+          await vp.save();
+        }
+      }
+    } else if (removedPayment.linkedExpenseId) {
       await Expense.findByIdAndUpdate(removedPayment.linkedExpenseId, { isDeleted: true });
     }
 
     purchase.payments!.splice(paymentIndex, 1);
+    purchase.paidAmount = purchase.payments!.reduce((sum, p) => sum + (p.amount || 0), 0);
     await purchase.save();
 
     await createAuditLog({
@@ -1002,6 +1137,19 @@ router.delete('/:id', requireManagerOrAdmin, async (req: AuthRequest, res: Respo
       referenceId: new mongoose.Types.ObjectId(purchaseId),
     });
     await StockPurchase.findByIdAndUpdate(purchaseId, { isDeleted: true });
+
+    // Reclassify any batch payment allocation for this deleted bill as unallocated advance credit
+    const affectedBatches = await VendorPayment.find({
+      isDeleted: false,
+      'allocations.targetId': new mongoose.Types.ObjectId(purchaseId),
+    });
+    for (const batch of affectedBatches) {
+      batch.allocations = (batch.allocations || []).filter((a) => a.targetId.toString() !== purchaseId);
+      batch.allocatedAmount = batch.allocations.reduce((s, a) => s + a.amount, 0);
+      batch.unallocatedAmount = Math.max(0, batch.amount - batch.allocatedAmount);
+      await batch.save();
+    }
+
     await createAuditLog({ action: 'DELETE', resource: 'StockPurchase', resourceId: purchaseId, userId: req.user?._id?.toString() });
     res.json({ success: true, message: 'Purchase deleted and stock reversed' });
   } catch (err) {

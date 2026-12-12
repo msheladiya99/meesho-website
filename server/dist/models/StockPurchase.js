@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.StockPurchase = void 0;
 const mongoose_1 = __importStar(require("mongoose"));
 const stockPurchasePaymentSchema = new mongoose_1.Schema({
+    paymentBatchId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'VendorPayment', index: true },
     amount: { type: Number, required: true, min: 1 },
     paymentDate: { type: Date, default: Date.now },
     paidBy: { type: String, enum: ['business', 'partner'], default: 'business' },
@@ -80,6 +81,9 @@ const stockPurchaseSchema = new mongoose_1.Schema({
 stockPurchaseSchema.pre('save', function () {
     if (Array.isArray(this.payments) && this.payments.length > 0) {
         this.paidAmount = this.payments.reduce((sum, p) => sum + (p.amount || 0), 0);
+    }
+    else if (this.isModified('payments') && (!this.payments || this.payments.length === 0) && !this.isNew) {
+        this.paidAmount = 0;
     }
     this.dueAmount = Math.max(0, (this.totalAmount || 0) - (this.paidAmount || 0));
     if ((this.paidAmount || 0) <= 0) {
